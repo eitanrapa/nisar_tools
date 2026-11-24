@@ -99,8 +99,12 @@ def _band(rng, texture, shift, lines, bandwidth, fs, keep):
     return out
 
 
-@pytest.fixture
-def two_band_rslc(tmp_path):
+def _two_band_rslc(path, pols_a=("HH",), pols_b=("HH",)):
+    """The synthetic two-band RSLC, written to `path`.
+
+    `pols_a` / `pols_b` list each band's polarizations in the product's order:
+    HH images the shared ground texture, any other one an unrelated texture.
+    """
     rng = np.random.default_rng(3)
     lines, width_b, factor = 1280, 512, 8
     width_a = width_b * factor
@@ -110,7 +114,11 @@ def two_band_rslc(tmp_path):
     a = _band(rng, texture, 0.0, lines, 40e6, fs, width_a)
     b = np.vstack([_band(rng, texture, 2.0, 640, 5e6, fs, width_a)[:, ::factor],     # 6.25 m further
                    _band(rng, texture, 5.0, 640, 5e6, fs, width_a)[:, ::factor]])    # 15.6 m further
-    path = tmp_path / "rslc.h5"
+    cross = {}
+    if set(pols_a) | set(pols_b) != {"HH"}:
+        other = _texture(np.random.default_rng(11), width_a + 2 * PAD)
+        cross = {"A": _band(rng, other, 0.0, lines, 40e6, fs, width_a),
+                 "B": _band(rng, other, 0.0, lines, 5e6, fs, width_a)[:, ::factor]}
     epoch = radar.epoch_units(rs.EPOCH)
     with h5py.File(path, "w") as f:
         ident = f.create_group("science/LSAR/identification")
@@ -121,19 +129,26 @@ def two_band_rslc(tmp_path):
         sw["zeroDopplerTime"] = grid.sensing_start + np.arange(lines) / grid.prf
         sw["zeroDopplerTime"].attrs["units"] = np.bytes_(epoch)
         sw["zeroDopplerTimeSpacing"] = 1.0 / grid.prf
-        for name, data, spacing, bw in (("A", a, qa.CLOCK_PERIOD_M, 40e6), ("B", b, factor * qa.CLOCK_PERIOD_M, 5e6)):
+        for name, data, spacing, bw, pols in (("A", a, qa.CLOCK_PERIOD_M, 40e6, pols_a),
+                                              ("B", b, factor * qa.CLOCK_PERIOD_M, 5e6, pols_b)):
             g = sw.create_group(f"frequency{name}")
-            g["listOfPolarizations"] = np.array([b"HH"])
+            g["listOfPolarizations"] = np.array([p.encode() for p in pols])
             g["slantRange"] = grid.starting_range + np.arange(data.shape[1]) * spacing
             g["processedCenterFrequency"] = 1239e6 if name == "A" else 1293.5e6
             g["processedRangeBandwidth"] = bw
-            g["HH"] = data
+            for p in pols:
+                g[p] = data if p == "HH" else cross[name]
             n = data.shape[1]
             valid = _swath(lines, 0, n)
             valid[640:, 0] = factor if name == "A" else 1       # the data window changes at line 640
             g["numberOfSubSwaths"] = 1
             g["validSamplesSubSwath1"] = valid.astype(np.uint32)
     return path
+
+
+@pytest.fixture
+def two_band_rslc(tmp_path):
+    return _two_band_rslc(tmp_path / "rslc.h5")
 
 
 def test_band_offset_recovers_each_data_windows_shift(two_band_rslc):
@@ -146,6 +161,28 @@ def test_band_offset_recovers_each_data_windows_shift(two_band_rslc):
     r = np.full(2, 0.5 * (off.ranges[0] + off.ranges[-1]))
     np.testing.assert_allclose(off.shift(t, r), [off.offset[0, 1], off.offset[1, 1]])
     assert "data window" not in off.summary() and off.k.dtype.kind == "i"
+
+
+BAND_OFFSET_KW = dict(step=128 / 1520.0, bins=2, window=1024, lines=128, group=32, min_peak=0.3, margin=0.02)
+
+
+def _assert_two_windows(off):
+    assert off.offset.shape == (2, 2) and off.measured.all()
+    np.testing.assert_allclose(off.offset[0], 2 * qa.CLOCK_PERIOD_M, atol=0.35)
+    np.testing.assert_allclose(off.offset[1], 5 * qa.CLOCK_PERIOD_M, atol=0.35)
+
+
+def test_band_offset_reads_one_polarization_in_both_bands(tmp_path):
+    """Granules list their polarizations in either order, per band: 040A 017's 2026-10-14 RSLC lists A [HH, HV] and
+    B [HV, HH]. Each band's first listed one paired A's HH with B's HV. Both bands are read in one polarization: HH
+    where both have it, unless another is asked for."""
+    path = _two_band_rslc(tmp_path / "order.h5", pols_a=("HH", "HV"), pols_b=("HV", "HH"))
+    off = qa.band_offset(path, **BAND_OFFSET_KW)
+    _assert_two_windows(off)
+    assert off.polarization == "HH" and "(HH)" in off.summary()
+    assert qa.band_offset(path, polarization="HV", **BAND_OFFSET_KW).polarization == "HV"
+    with pytest.raises(ValueError, match="VV"):
+        qa.band_offset(path, polarization="VV", **BAND_OFFSET_KW)
 
 
 def test_band_offset_needs_band_b(tmp_path):

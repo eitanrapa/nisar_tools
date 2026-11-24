@@ -74,7 +74,8 @@ Band B's slant ranges are off by whole periods of the 48 MHz clock it is decimat
 a data window (they update every ~10 s), the same on most dates of a track, and on some granules different across
 range. On a pair it does not misregister B against itself, but it misplaces B against A, and a split-spectrum screen
 then mistakes the deformation's range gradient for ionosphere (about 12 times the offset times the gradient).
-`band_offset` measures the offset per data window and range bin by cross-correlating the two bands' amplitudes;
+`band_offset` measures the offset per data window and range bin by cross-correlating the two bands' amplitudes,
+both in one polarization (HH where both bands have it, or `polarization=`: granules list them in either order);
 `geocode_rslc(range_shift={"B": band_offset(rslc).shift})` removes it.
 
 The measured offset also holds the ionosphere: B, the higher band, is delayed 0.0217 m less per slant TECU, so dusk

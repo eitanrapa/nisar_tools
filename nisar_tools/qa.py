@@ -255,7 +255,8 @@ class BandOffset:
     calibration and B's dispersive delay against A (B, the higher band, is
     delayed less, 0.0217 m per slant TECU). Pass this object or its `shift` to
     `geocode_rslc(range_shift=)`: with a `tec_file`, which removes each band's
-    own delay, the geocoding takes that dispersive part back out.
+    own delay, the geocoding takes that dispersive part back out. Both bands
+    were read in `polarization`.
     """
 
     granule: str
@@ -266,6 +267,7 @@ class BandOffset:
     measured: np.ndarray
     calibration: float = B_CALIBRATION_M
     ionosphere: float = IONOSPHERE_GUESS_M
+    polarization: str = None
 
     @property
     def k(self):
@@ -284,7 +286,8 @@ class BandOffset:
 
     def summary(self):
         """One line per data window, for logs."""
-        rows = [f"{self.granule}: band B lies beyond A by k x {CLOCK_PERIOD_M:.4f} m + ~{self.calibration} m, "
+        pol = f" ({self.polarization})" if self.polarization else ""
+        rows = [f"{self.granule}{pol}: band B lies beyond A by k x {CLOCK_PERIOD_M:.4f} m + ~{self.calibration} m, "
                 f"by range bin of {np.diff(self.ranges).mean() / 1e3:.0f} km"]
         for i in range(self.offset.shape[0]):
             cells = " ".join(f"{v:5.1f}{'' if m else '*'}" for v, m in zip(self.offset[i], self.measured[i]))
@@ -338,9 +341,22 @@ def _cell_offsets(blocks, times, ranges, margin, agree, min_blocks):
     return values, np.isfinite(values)
 
 
+def _shared_polarization(r, polarization=None):
+    """The polarization both bands are read in: `polarization`, else HH, VV, or band A's first that B also has."""
+    a, b = r.polarizations("A"), r.polarizations("B")
+    if polarization is not None:
+        if polarization not in a or polarization not in b:
+            raise ValueError(f"{r.granule_id}: {polarization} is not in both bands (A {a}, B {b})")
+        return polarization
+    for p in ("HH", "VV", *a):
+        if p in a and p in b:
+            return p
+    raise ValueError(f"{r.granule_id}: bands A {a} and B {b} share no polarization")
+
+
 def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_peak=0.6,
                 limits=(-40.0, 5.0), margin=0.5, agree=0.75, min_blocks=2, ionosphere=IONOSPHERE_GUESS_M,
-                calibration=B_CALIBRATION_M):
+                calibration=B_CALIBRATION_M, polarization=None):
     """Measure band B's slant-range offset against band A on the same ground.
 
     Every `step` seconds, a `lines`-line block of A, low-passed to B's
@@ -353,6 +369,10 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
     leaving out `margin` seconds at each window's edges, where the synthetic
     aperture mixes the two windows. The offset changes at data-window updates
     and, on some granules, across range within one window.
+
+    Both bands are read in one `polarization`: by default HH where both have
+    it, else VV, else band A's first that B also lists. Granules list their
+    polarizations in either order, per band.
 
     Needs both bands, with B's range grid nested in A's (same first range, a
     whole number of A samples per B sample), as in NISAR's 40 + 5 MHz mode.
@@ -370,7 +390,8 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
             raise NotImplementedError("band B's range grid is not nested in band A's")
         fs = 299792458.0 / (2 * ga.range_pixel_spacing)
         bandwidth = float(r.swath("B")["processedRangeBandwidth"][()])
-        da, db = r.image("A", r.polarizations("A")[0]), r.image("B", r.polarizations("B")[0])
+        pol = _shared_polarization(r, polarization)
+        da, db = r.image("A", pol), r.image("B", pol)
         va = r.valid_samples("A")
         first = np.min([v[:, 0][v[:, 1] > v[:, 0]].min() for v in va if np.any(v[:, 1] > v[:, 0])])
         last = np.max([v[:, 1][v[:, 1] > v[:, 0]].max() for v in va if np.any(v[:, 1] > v[:, 0])])
@@ -402,7 +423,7 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
         medians, measured = _cell_offsets(blocks, times, ranges, margin, agree, min_blocks)
         return BandOffset(granule=r.granule_id, blocks=blocks, times=times, ranges=ranges,
                           offset=_fill(-np.nan_to_num(medians), measured), measured=measured,
-                          calibration=calibration, ionosphere=ionosphere)
+                          calibration=calibration, ionosphere=ionosphere, polarization=pol)
     finally:
         if own:
             r.close()
