@@ -13,8 +13,11 @@ igrams = stack.form_interferograms(
 The result holds the complex `igram` (`reference * conj(secondary)`) and its `coherence`, estimated from the same
 looks, on `(pair, y, x)`.
 
-- `sigma` (Gaussian only) is the filter's standard deviation in input pixels; it defaults to `looks`. A smaller value,
-  such as `looks / 2`, keeps steeper phase gradients.
+- `looks` is one count for both axes or a `(y, x)` pair. The 20 MHz (2005-mode) GSLCs post at 10 m in x and 5 m in
+  y, so `looks=(10, 5)` gives the same 50 m cells there as `looks=10` on 5 m pixels.
+- `sigma` (Gaussian only) is the filter's standard deviation in input pixels, one number or a `(y, x)` pair; it
+  defaults to `looks`. A smaller value, such as `looks / 2`, keeps steeper phase gradients. With looks that differ
+  per axis, give `sigma` per axis too.
 - `nan_aware=True` (the default) averages over valid samples only, so the NaN at a swath edge or a mask does not spread
   across the multilook window. `min_valid_fraction` (0.5) is how much of an output pixel's weight must come from valid
   input for it to be kept.

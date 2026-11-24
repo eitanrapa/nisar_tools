@@ -534,3 +534,9 @@ def test_snaphu_is_given_the_looks_of_the_multilook_kernel(gslc_factory, tmp_pat
     assert stored_nlooks("boxcar") == round(25 * abs(spacing[1]) / 8 * abs(spacing[0]) / 3)
     gaussian.unwrap(ws, name="older", nproc=1, nlooks=7)
     assert stored_nlooks("older") == 7
+    # looks per axis: each axis keeps its own kernel looks (20 MHz GSLCs post at 10 m in x, 5 m in y)
+    axes = stack.form_interferograms(looks=(6, 3), downsample=True, convolution="Gaussian")
+    axes.unwrap(ws, name="axes", nproc=1)
+    ly, lx = _kernels.kernel_looks(6, "Gaussian"), _kernels.kernel_looks(3, "Gaussian")
+    assert stored_nlooks("axes") == round(ly * lx * abs(spacing[1]) / 8 * abs(spacing[0]) / 3)
+    assert json.loads(ws._stored_attr("axes", "params"))["looks"] == [6, 3]

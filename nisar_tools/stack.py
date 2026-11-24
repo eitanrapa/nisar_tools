@@ -300,10 +300,15 @@ class GSLCStack(RasterStackMixin):
         `phase_model`: a phase taken out of every pair before multilooking and
         added back after unwrapping (see `InterferogramStack.from_slc_stack`).
 
-        `sigma` (Gaussian only) is the filter's sigma in input samples; the
-        default `None` is `looks`. `sigma=looks/2` keeps steep near-fault
-        phase gradients that the default smooths away (see
-        `nisar_tools._kernels.gaussian_sigma`).
+        `looks` is one sample count for both axes or a `(y, x)` pair: the 20 MHz
+        (2005-mode) GSLCs post at 10 m in x and 5 m in y, so `looks=(10, 5)`
+        gives square 50 m cells (`nisar_tools._kernels.look_pair`).
+
+        `sigma` (Gaussian only) is the filter's sigma in input samples, one
+        number or a `(y, x)` pair; the default `None` is `looks`, per axis.
+        `sigma=looks/2` keeps steep near-fault phase gradients that the
+        default smooths away (see `nisar_tools._kernels.gaussian_sigma`).
+        With looks that differ per axis, one number is refused.
 
         `nan_aware` (default) multilooks over the valid samples only, so the
         NaN left by the swath edge or by `merge` does not spread across

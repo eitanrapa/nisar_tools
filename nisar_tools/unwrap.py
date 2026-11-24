@@ -142,7 +142,7 @@ class UnwrappedStack(RasterStackMixin):
         ds = igrams.ds
         npair = ds.sizes["pair"]
         ny, nx = ds.sizes["y"], ds.sizes["x"]
-        looks = int(ds.attrs.get("looks", 1))
+        looks = _kernels.looks_attr(ds.attrs.get("looks", 1))
         # On a geocoded near-polar-orbit grid, azimuth (along-track) runs
         # closest to y and range to x.
         spacing_az = float(ds.attrs.get("y_spacing", 1.0))
@@ -150,9 +150,11 @@ class UnwrappedStack(RasterStackMixin):
 
         # The equivalent looks of the multilook kernel (the Gaussian's are several times its `looks`), times the
         # resolution cells per sample, as SNAPHU defines nlooks; an explicit `nlooks` (an older store's) overrides.
-        per_axis = _kernels.kernel_looks(looks, ds.attrs.get("convolution", "Uniform"), ds.attrs.get("sigma"),
-                                         ds.attrs.get("downsample", True))
-        nlooks = (_kernels.snaphu_nlooks(per_axis, per_axis, spacing_az, spacing_rg, res_az, res_rg)
+        convolution = ds.attrs.get("convolution", "Uniform")
+        sigmas = (_kernels.sigma_pair(looks, ds.attrs.get("sigma")) if convolution == "Gaussian" else (None, None))
+        looks_az, looks_rg = (_kernels.kernel_looks(n, convolution, s, ds.attrs.get("downsample", True))
+                              for n, s in zip(_kernels.look_pair(looks), sigmas))
+        nlooks = (_kernels.snaphu_nlooks(looks_az, looks_rg, spacing_az, spacing_rg, res_az, res_rg)
                   if nlooks is None else int(nlooks))
         ntiles, overlap = _kernels.snaphu_params(
             (ny, nx), nproc, ntiles=ntiles, tile_overlap=tile_overlap,

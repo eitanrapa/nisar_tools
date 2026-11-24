@@ -122,6 +122,9 @@ class InterferogramStack(RasterStackMixin):
             raise ValueError("convolution must be Uniform or Gaussian")
         if sigma is not None and convolution != "Gaussian":
             raise ValueError("sigma applies to the Gaussian multilook only")
+        looks_y, looks_x = _kernels.look_pair(looks)
+        if convolution == "Gaussian":
+            _kernels.sigma_pair(looks, sigma)          # refuses one sigma for looks that differ per axis
 
         pair_list = make_pairs(pairs, stack.sizes["time"])
         if len(pair_list) == 0:
@@ -142,16 +145,16 @@ class InterferogramStack(RasterStackMixin):
         # the absolute lattice, so this frame's multilooked grid depends only on
         # the native grid and `looks` -- never on the crop it came from. Two
         # frames of one track then land on a shared lattice and merge exactly.
-        lead_x = _kernels.lattice_lead(x, looks) if (align_looks and downsample) else 0
-        lead_y = _kernels.lattice_lead(y, looks) if (align_looks and downsample) else 0
+        lead_x = _kernels.lattice_lead(x, looks_x) if (align_looks and downsample) else 0
+        lead_y = _kernels.lattice_lead(y, looks_y) if (align_looks and downsample) else 0
         if lead_x or lead_y:
             ref = ref.isel(x=slice(lead_x, None), y=slice(lead_y, None))
             sec = sec.isel(x=slice(lead_x, None), y=slice(lead_y, None))
             x = x[lead_x:]
             y = y[lead_y:]
 
-        max_x = len(x) // looks * looks
-        max_y = len(y) // looks * looks
+        max_x = len(x) // looks_x * looks_x
+        max_y = len(y) // looks_y * looks_y
         if downsample and (max_x == 0 or max_y == 0):
             raise ValueError(
                 f"Not enough samples to multilook by {looks} after aligning to "
@@ -172,8 +175,8 @@ class InterferogramStack(RasterStackMixin):
         )
 
         if downsample:
-            new_x = _kernels.downsampled_coords(x, looks, max_x)
-            new_y = _kernels.downsampled_coords(y, looks, max_y)
+            new_x = _kernels.downsampled_coords(x, looks_x, max_x)
+            new_y = _kernels.downsampled_coords(y, looks_y, max_y)
         else:
             new_x, new_y = x, y
 
@@ -195,7 +198,7 @@ class InterferogramStack(RasterStackMixin):
         ds.attrs.update(
             epsg=stack.epsg,
             direction=stack.direction,
-            looks=int(looks),
+            looks=_kernels.looks_attr(looks),
             downsample=bool(downsample),
             align_looks=bool(align_looks),
             convolution=convolution,
@@ -206,7 +209,7 @@ class InterferogramStack(RasterStackMixin):
             pairs=[list(p) for p in pair_list],
         )
         if sigma is not None:
-            ds.attrs["sigma"] = float(sigma)
+            ds.attrs["sigma"] = _kernels.sigma_attr(looks, sigma)
         if phase_model is not None:
             ds["phase_model"] = (("y", "x"), model_at(np.asarray(new_x, float), np.asarray(new_y, float)))
             ds.attrs["phase_model"] = model_desc
@@ -527,7 +530,8 @@ class InterferogramStack(RasterStackMixin):
         # the stage's hash only then; a new value (a new alpha, say) changes the
         # hash and the stage is recomputed.
         if self.ds.attrs.get("sigma") is not None:
-            full["sigma"] = float(self.ds.attrs["sigma"])
+            s = self.ds.attrs["sigma"]
+            full["sigma"] = float(s) if np.ndim(s) == 0 else [float(v) for v in s]
         if self.ds.attrs.get("goldstein") is not None:
             full["goldstein"] = self.ds.attrs["goldstein"]
         if self.ds.attrs.get("water_mask") is not None:

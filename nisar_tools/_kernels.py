@@ -102,7 +102,7 @@ def _fillna_zero(arr):
 
 
 def _overlap_depth(looks, convolution, sigma=None):
-    """Chunk-overlap depth needed so a windowed filter matches the global one.
+    """Chunk-overlap depth needed so a windowed filter matches the global one, along one axis.
 
     The depth must be at least the filter's radius, otherwise contributions
     from neighbouring chunks are silently dropped and chunk seams appear.
@@ -111,13 +111,19 @@ def _overlap_depth(looks, convolution, sigma=None):
     - Gaussian filter of `sigma` (default `looks`) reaches
       `int(truncate*sigma + 0.5)` samples, where scipy's default `truncate` is 4.0,
       and one more for an even `looks`, whose kernel sits half a sample early
-      (`_block_centred_gaussian`).
+      (`_smooth`).
     """
     if convolution == "Gaussian":
         return int(4.0 * gaussian_sigma(looks, sigma) + 0.5) + (looks % 2 == 0)
     if convolution == "Uniform":
         return looks // 2 + 1
     raise ValueError("convolution must be Uniform or Gaussian")
+
+
+def _overlap_depths(looks, convolution, sigma=None):
+    """`_overlap_depth` of each axis, `(y, x)`."""
+    (ly, lx), (sy, sx) = look_pair(looks), (sigma_pair(looks, sigma) if convolution == "Gaussian" else (None, None))
+    return _overlap_depth(ly, convolution, sy), _overlap_depth(lx, convolution, sx)
 
 
 def gaussian_sigma(looks, sigma=None):
@@ -134,6 +140,54 @@ def gaussian_sigma(looks, sigma=None):
     return s
 
 
+def look_pair(looks):
+    """`looks` as `(y, x)` sample counts: one number for both axes, or a pair in the arrays' `(y, x)` order.
+
+    NISAR's 20 MHz (2005-mode) GSLCs post at 10 m in x and 5 m in y, so `looks=(10, 5)` gives square 50 m cells
+    where `looks=10` gives 100 x 50 m ones.
+    """
+    v = np.atleast_1d(np.asarray(looks))
+    if v.ndim != 1 or v.size not in (1, 2) or v.dtype.kind not in "iuf":
+        raise ValueError(f"looks must be a number or a (y, x) pair, not {looks!r}")
+    v = np.repeat(v, 2) if v.size == 1 else v
+    out = (int(v[0]), int(v[1]))
+    if out[0] != v[0] or out[1] != v[1] or min(out) < 1:
+        raise ValueError(f"looks must be whole numbers of samples, at least 1, not {looks!r}")
+    return out
+
+
+def looks_attr(looks):
+    """`looks` as attrs and stage hashes record it: one int when both axes agree (as before looks could differ per
+    axis, so existing stores keep their hashes), else `[y, x]`."""
+    ly, lx = look_pair(looks)
+    return ly if ly == lx else [ly, lx]
+
+
+def sigma_pair(looks, sigma=None):
+    """The Gaussian multilook's sigma per axis, `(y, x)`, in input samples: each axis's `looks` by default.
+
+    One `sigma` applies to both axes only where `looks` does: with looks that differ per axis it is refused, since
+    it would smooth the two axes differently in metres.
+    """
+    ly, lx = look_pair(looks)
+    if sigma is None:
+        return gaussian_sigma(ly), gaussian_sigma(lx)
+    s = np.atleast_1d(np.asarray(sigma, float))
+    if s.ndim != 1 or s.size not in (1, 2):
+        raise ValueError(f"sigma must be a number or a (y, x) pair, not {sigma!r}")
+    if s.size == 1:
+        if ly != lx:
+            raise ValueError(f"looks {(ly, lx)} differ per axis: give sigma per axis too, as (y, x)")
+        s = np.repeat(s, 2)
+    return gaussian_sigma(ly, s[0]), gaussian_sigma(lx, s[1])
+
+
+def sigma_attr(looks, sigma):
+    """An explicit `sigma` as attrs and stage hashes record it: a float when both axes agree, else `[y, x]`."""
+    sy, sx = sigma_pair(looks, sigma)
+    return sy if sy == sx else [sy, sx]
+
+
 def _gaussian_taps(looks, sigma, shifted):
     """The Gaussian multilook's 1-D taps, scipy's (`truncate` 4.0): centred on a sample, or with `shifted` half a
     sample before it (an even number of taps)."""
@@ -144,37 +198,45 @@ def _gaussian_taps(looks, sigma, shifted):
     return w / w.sum()
 
 
-def _block_centred_gaussian(arr, looks, sigma):
-    """The Gaussian multilook along the last two axes, each output centred half a sample before its sample.
+def _smooth(arr, looks, downsample, convolution, sigma=None):
+    """The multilook's filter along the last two axes (`looks`, `sigma` per axis), leaving leading axes alone.
 
     A downsampled output is labelled with its block's mean coordinate, `kL + (L - 1)/2`, and sampled at
-    `kL + L // 2`: for an even `L` those differ by half a sample, so the kernel is centred there instead.
+    `kL + L // 2`: for an even `L` those differ by half a sample, so along such an axis the Gaussian is centred
+    half a sample early. A scalar `looks` makes exactly the scipy calls it always did.
     """
-    taps = _gaussian_taps(looks, sigma, shifted=True)
-    out = correlate1d(arr, taps, axis=-1, mode="constant", cval=0.0)
-    return correlate1d(out, taps, axis=-2, mode="constant", cval=0.0)
+    ly, lx = look_pair(looks)
+    n_lead = arr.ndim - 2                         # leading non-spatial (stack/pair) axes, if any
+    if convolution == "Uniform":
+        return uniform_filter(arr, size=(1,) * n_lead + (ly, lx), mode="constant", cval=0.0)
+    if convolution != "Gaussian":
+        raise ValueError("convolution must be Uniform or Gaussian")
+    sy, sx = sigma_pair(looks, sigma)
+    shift_y, shift_x = bool(downsample) and ly % 2 == 0, bool(downsample) and lx % 2 == 0
+    if shift_y and shift_x:
+        out = correlate1d(arr, _gaussian_taps(lx, sx, shifted=True), axis=-1, mode="constant", cval=0.0)
+        return correlate1d(out, _gaussian_taps(ly, sy, shifted=True), axis=-2, mode="constant", cval=0.0)
+    if not (shift_y or shift_x):
+        return gaussian_filter(arr, sigma=(0.0,) * n_lead + (sy, sx), mode="constant", cval=0.0)
+    out = arr
+    for axis, n, s, shifted in ((-2, ly, sy, shift_y), (-1, lx, sx, shift_x)):
+        out = (correlate1d(out, _gaussian_taps(n, s, shifted=True), axis=axis, mode="constant", cval=0.0) if shifted
+               else gaussian_filter1d(out, s, axis=axis, mode="constant", cval=0.0))
+    return out
 
 
 def multilook(arr, max_x, max_y, looks, downsample, convolution, *, sigma=None):
     """Convolve and (optionally) downsample a 2D array. Verbatim numpy kernel.
 
     Mirrors the original `_multilook_array`. Operates on real or complex
-    numpy arrays via scipy's filters directly. `sigma` (Gaussian only) is the
-    filter's sigma in input samples, default `looks` (see `gaussian_sigma`).
+    numpy arrays via scipy's filters directly. `looks` is one count for both
+    axes or a `(y, x)` pair (`look_pair`); `sigma` (Gaussian only) is the
+    filter's sigma in input samples, default `looks` (see `sigma_pair`).
     """
-    if convolution == "Gaussian" and downsample and looks % 2 == 0:
-        smoothed = _block_centred_gaussian(arr, looks, sigma)
-    elif convolution == "Gaussian":
-        smoothed = gaussian_filter(arr, sigma=gaussian_sigma(looks, sigma), mode="constant", cval=0.0)
-    elif convolution == "Uniform":
-        smoothed = uniform_filter(arr, size=looks, mode="constant", cval=0.0)
-    else:
-        raise ValueError("convolution must be Uniform or Gaussian")
-
+    smoothed = _smooth(arr, looks, downsample, convolution, sigma)
     if downsample:
-        smoothed_truncated = smoothed[:max_y, :max_x]
-        smoothed = smoothed_truncated[looks // 2 :: looks, looks // 2 :: looks]
-
+        ly, lx = look_pair(looks)
+        smoothed = smoothed[:max_y, :max_x][ly // 2 :: ly, lx // 2 :: lx]
     return smoothed
 
 
@@ -187,30 +249,16 @@ def multilook_dask(arr, max_x, max_y, looks, downsample, convolution, *, sigma=N
     `map_overlap` with a mode-dependent depth so the result is independent
     of the chunk layout.
     """
-    depth = _overlap_depth(looks, convolution, sigma)
+    depth_y, depth_x = _overlap_depths(looks, convolution, sigma)
     ndim = arr.ndim
-    n_lead = ndim - 2  # leading non-spatial (stack/pair) axes, if any
 
-    # Filter only the trailing two spatial axes. A per-axis parameter of
-    # 0 (Gaussian sigma) or 1 (uniform size) leaves the leading stack axes
-    # untouched, so pairs/dates never mix even when chunked together.
-    if convolution == "Gaussian" and downsample and looks % 2 == 0:
-        def _f(block):
-            return _block_centred_gaussian(block, looks, sigma)
-    elif convolution == "Gaussian":
-        g = gaussian_sigma(looks, sigma)
-        sigmas = (0.0,) * n_lead + (g, g)
-
-        def _f(block):
-            return gaussian_filter(block, sigma=sigmas, mode="constant", cval=0.0)
-    else:
-        size = (1,) * n_lead + (looks, looks)
-
-        def _f(block):
-            return uniform_filter(block, size=size, mode="constant", cval=0.0)
+    # Filter only the trailing two spatial axes (`_smooth`): pairs/dates on a
+    # leading axis never mix, even when chunked together.
+    def _f(block):
+        return _smooth(block, looks, downsample, convolution, sigma)
 
     # Overlap only the trailing spatial axes; never the leading stack axis.
-    spatial_depth = {ndim - 2: depth, ndim - 1: depth}
+    spatial_depth = {ndim - 2: depth_y, ndim - 1: depth_x}
 
     if arr.dtype.kind == "c":
         real = arr.real.map_overlap(_f, depth=spatial_depth, boundary=0.0)
@@ -220,8 +268,9 @@ def multilook_dask(arr, max_x, max_y, looks, downsample, convolution, *, sigma=N
         smoothed = arr.map_overlap(_f, depth=spatial_depth, boundary=0.0)
 
     if downsample:
+        ly, lx = look_pair(looks)
         smoothed = smoothed[..., :max_y, :max_x]
-        smoothed = smoothed[..., looks // 2 :: looks, looks // 2 :: looks]
+        smoothed = smoothed[..., ly // 2 :: ly, lx // 2 :: lx]
 
     return smoothed
 
@@ -253,31 +302,23 @@ def boundary_response_profiles(ny, nx, max_x, max_y, looks, downsample,
     each vector in turn: the outer product is a full-grid float64 array, and
     multiplying it into a dask expression embeds it in every task's payload.
     """
-    if convolution == "Gaussian" and downsample and looks % 2 == 0:
-        taps = _gaussian_taps(looks, sigma, shifted=True)
-
-        def _f(n):
-            return correlate1d(np.ones(n), taps, mode="constant", cval=0.0)
-    elif convolution == "Gaussian":
-        def _f(n):
-            return gaussian_filter1d(
-                np.ones(n), gaussian_sigma(looks, sigma), mode="constant", cval=0.0
-            )
-    elif convolution == "Uniform":
-        def _f(n):
-            return uniform_filter1d(
-                np.ones(n), looks, mode="constant", cval=0.0
-            )
-    else:
+    if convolution not in VALID_CONVOLUTIONS:
         raise ValueError("convolution must be Uniform or Gaussian")
+    (ly, lx) = look_pair(looks)
+    sy, sx = sigma_pair(looks, sigma) if convolution == "Gaussian" else (None, None)
 
-    prof_y, prof_x = _f(ny), _f(nx)
-    if downsample:
+    def _f(n, m, s, size):
+        if convolution == "Gaussian" and downsample and m % 2 == 0:
+            p = correlate1d(np.ones(n), _gaussian_taps(m, s, shifted=True), mode="constant", cval=0.0)
+        elif convolution == "Gaussian":
+            p = gaussian_filter1d(np.ones(n), s, mode="constant", cval=0.0)
+        else:
+            p = uniform_filter1d(np.ones(n), m, mode="constant", cval=0.0)
         # Same truncate-then-stride as ``multilook``, so this lands on the
         # downsampled grid.
-        prof_y = prof_y[:max_y][looks // 2 :: looks]
-        prof_x = prof_x[:max_x][looks // 2 :: looks]
-    return prof_y, prof_x
+        return p[:size][m // 2 :: m] if downsample else p
+
+    return _f(ny, ly, sy, max_y), _f(nx, lx, sx, max_x)
 
 
 def igram_coherence(c1, c2, max_x, max_y, looks, downsample, convolution,
@@ -1637,9 +1678,9 @@ def snaphu_params_check(igram_shape, ntiles, tile_overlap, min_region_size=100):
 
 
 def kernel_looks(looks, convolution, sigma=None, downsample=True):
-    """The multilook kernel's equivalent number of samples per axis, `(sum w)^2 / sum w^2`.
+    """The multilook kernel's equivalent number of samples along one axis, `(sum w)^2 / sum w^2`.
 
-    `looks` for the boxcar. For the Gaussian (sigma `looks` by default) it is
+    `looks` (that axis's) for the boxcar. For the Gaussian (sigma `looks` by default) it is
     about `2 sqrt(pi) sigma`, 3.5 times `looks`: SNAPHU wants the looks the
     coherence was actually estimated with, filter included.
     """

@@ -428,3 +428,31 @@ def test_persist_resume_roundtrip(gslc_factory, tmp_path):
     assert ws.exists("igrams")
     again = InterferogramStack.from_zarr(ws.path("igrams"))
     assert again.sizes["pair"] == 1
+
+
+def test_looks_per_axis_give_square_cells_on_a_20_mhz_grid(gslc_factory, tmp_path):
+    """20 MHz (2005-mode) GSLCs post at 10 m in x and 5 m in y, so `looks=10` made 100 x 50 m cells (091D 072,
+    112A 018). `looks=(10, 5)`, in (y, x) order, makes square 50 m ones, anchored to the native lattice on each axis,
+    and is recorded as such; a scalar `looks` is recorded as the int it was, so existing stores keep their hashes."""
+    grid = dict(ny=130, nx=70, x0=400000.0, y0=4_000_000.0, dx=10.0, dy=5.0)
+    gs = [GSLC(gslc_factory(seed=k, datetime_str=f"2025-12-{10 + 12 * k:02d}T02:32:50.000000000", **grid))
+          for k in range(2)]
+    stack = GSLCStack.from_gslcs(gs)
+    ig = stack.form_interferograms(looks=(10, 5), convolution="Gaussian")
+    assert np.allclose(np.abs(np.diff(ig.x)), 50.0) and np.allclose(np.abs(np.diff(ig.y)), 50.0)
+    assert ig.ds.attrs["looks"] == [10, 5] and "sigma" not in ig.ds.attrs
+    assert stack.form_interferograms(looks=10).ds.attrs["looks"] == 10
+    for lead_y, lead_x in ((3, 2), (7, 4)):
+        sub = GSLCStack(stack.ds.isel(x=slice(lead_x, None), y=slice(lead_y, None)))
+        ax, ay = (lambda i: (i.x, i.y))(sub.form_interferograms(looks=(10, 5), convolution="Gaussian"))
+        assert np.all(np.isin(np.round(ax, 6), np.round(ig.x, 6))) and np.all(np.isin(np.round(ay, 6), np.round(ig.y, 6)))
+    with pytest.raises(ValueError, match="per axis"):
+        stack.form_interferograms(looks=(10, 5), convolution="Gaussian", sigma=5)
+    assert stack.form_interferograms(looks=(10, 5), convolution="Gaussian", sigma=(5, 2.5)).ds.attrs["sigma"] == [5.0, 2.5]
+    ws = Workspace(tmp_path / "ws")
+    axes = ig.persist(ws, "igrams_axes")
+    square = stack.form_interferograms(looks=10, convolution="Gaussian").persist(ws, "igrams_scalar")
+    assert list(axes.ds.attrs["looks"]) == [10, 5] and square.ds.attrs["looks"] == 10
+    np.testing.assert_array_equal(axes.ds["coherence"].values, ig.ds["coherence"].values)
+    for g in gs:
+        g.close()

@@ -155,3 +155,50 @@ def test_a_downsampled_gaussian_sits_on_its_blocks_coordinates(looks, sigma):
                 _kernels.multilook_dask(da.from_array(ramp, chunks=(7, 9)), max_x, max_y, looks, True, "Gaussian",
                                         sigma=sigma).compute()):
         np.testing.assert_allclose((out / weight)[inner], want[inner], atol=1e-9)
+
+
+def test_looks_and_sigma_per_axis_parse():
+    """`looks` is one count for both axes or a `(y, x)` pair; a scalar is recorded as the int it always was."""
+    assert _kernels.look_pair(10) == (10, 10) and _kernels.look_pair((10, 5)) == (10, 5)
+    assert _kernels.look_pair([4.0, 2]) == (4, 2) and _kernels.look_pair(np.int64(3)) == (3, 3)
+    assert _kernels.looks_attr(10) == 10 and _kernels.looks_attr((5, 5)) == 5 and _kernels.looks_attr((10, 5)) == [10, 5]
+    for bad in (0, 2.5, (1, 2, 3), (4, 0), "10"):
+        with pytest.raises(ValueError):
+            _kernels.look_pair(bad)
+    assert _kernels.sigma_pair((10, 5)) == (10.0, 5.0) and _kernels.sigma_pair(10, 5) == (5.0, 5.0)
+    assert _kernels.sigma_pair((10, 5), (5, 2.5)) == (5.0, 2.5)
+    with pytest.raises(ValueError, match="per axis"):
+        _kernels.sigma_pair((10, 5), 5)
+    assert _kernels.sigma_attr(10, 5) == 5.0 and _kernels.sigma_attr((10, 5), (5, 2.5)) == [5.0, 2.5]
+
+
+@pytest.mark.parametrize("convolution", CONVOLUTIONS)
+@pytest.mark.parametrize("looks, sigma", [((4, 5), None), ((5, 4), None), ((10, 5), None), ((3, 6), (2.5, 1.5))])
+def test_looks_per_axis_sit_on_their_blocks_coordinates(convolution, looks, sigma):
+    """Looks that differ per axis (20 MHz GSLCs post at 10 m in x, 5 m in y): a linear field multilooked is the field
+    at each block's mean coordinate along both axes, numpy and dask (across chunk seams) alike, and each axis's
+    boundary response is the scalar kernel's for that axis's looks."""
+    sigma = sigma if convolution == "Gaussian" else None
+    (ly, lx), (dy, dx) = looks, _kernels._overlap_depths(looks, convolution, sigma)
+    my, mx = dy // ly + 2, dx // lx + 2                     # output pixels clear of the zero padding
+    ny, nx = (2 * my + 4) * ly + 3, (2 * mx + 6) * lx + 1
+    yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
+    ramp = 0.3 * xx - 0.2 * yy
+    max_x, max_y = nx // lx * lx, ny // ly * ly
+    x = _kernels.downsampled_coords(np.arange(nx, dtype=float), lx, max_x)
+    y = _kernels.downsampled_coords(np.arange(ny, dtype=float), ly, max_y)
+    want = 0.3 * x[None, :] - 0.2 * y[:, None]
+    weight = _kernels.boundary_response(ny, nx, max_x, max_y, looks, True, convolution, sigma=sigma)
+    out = _kernels.multilook(ramp, max_x, max_y, looks, True, convolution, sigma=sigma)
+    lazy = _kernels.multilook_dask(da.from_array(ramp, chunks=(7, 9)), max_x, max_y, looks, True, convolution,
+                                   sigma=sigma).compute()
+    assert out.shape == weight.shape == (max_y // ly, max_x // lx)
+    np.testing.assert_allclose(lazy, out, rtol=0, atol=1e-12)
+    inner = (slice(my, -my), slice(mx, -mx))
+    np.testing.assert_allclose((out / weight)[inner], want[inner], atol=1e-9)
+    sy, sx = (None, None) if sigma is None else sigma
+    py, px = _kernels.boundary_response_profiles(ny, nx, max_x, max_y, looks, True, convolution, sigma=sigma)
+    np.testing.assert_array_equal(py, _kernels.boundary_response_profiles(ny, 1, 1, max_y, ly, True, convolution,
+                                                                          sigma=sy)[0])
+    np.testing.assert_array_equal(px, _kernels.boundary_response_profiles(1, nx, max_x, 1, lx, True, convolution,
+                                                                          sigma=sx)[1])
