@@ -341,6 +341,16 @@ def _cell_offsets(blocks, times, ranges, margin, agree, min_blocks):
     return values, np.isfinite(values)
 
 
+def _swath_extent(valid_samples):
+    """Each line's `[start, end)` across its sub-swaths: from the nearest start to the furthest end of those with
+    data, `[0, 0]` where none has any."""
+    v = np.stack([np.asarray(s, np.int64) for s in valid_samples])
+    has = v[:, :, 1] > v[:, :, 0]
+    start = np.where(has, v[:, :, 0], np.iinfo(np.int64).max).min(axis=0)
+    start[~has.any(axis=0)] = 0
+    return np.stack([start, np.where(has, v[:, :, 1], 0).max(axis=0)], axis=1)
+
+
 def _shared_polarization(r, polarization=None):
     """The polarization both bands are read in: `polarization`, else HH, VV, or band A's first that B also has."""
     a, b = r.polarizations("A"), r.polarizations("B")
@@ -392,9 +402,10 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
         bandwidth = float(r.swath("B")["processedRangeBandwidth"][()])
         pol = _shared_polarization(r, polarization)
         da, db = r.image("A", pol), r.image("B", pol)
-        va = r.valid_samples("A")
-        first = np.min([v[:, 0][v[:, 1] > v[:, 0]].min() for v in va if np.any(v[:, 1] > v[:, 0])])
-        last = np.max([v[:, 1][v[:, 1] > v[:, 0]].max() for v in va if np.any(v[:, 1] > v[:, 0])])
+        va = [np.asarray(v, np.int64) for v in r.valid_samples("A")]
+        extent = _swath_extent(va)               # sub-swaths can be empty on most lines (091D 2026-10-18)
+        has = extent[:, 1] > extent[:, 0]
+        first, last = int(extent[has, 0].min()), int(extent[has, 1].max())
         ranges = ga.slant_range(np.linspace(first, last, bins + 1))
         t = r.zero_doppler_time
         search = 8 * factor
@@ -402,11 +413,12 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
         blocks = []
         for l0 in range(lines, ga.length - 2 * lines, max(int(step * ga.prf), lines)):
             l0 = (l0 // lines) * lines
-            lo = int(max(v[l0:l0 + lines, 0].max() for v in va[:1]))
-            hi = int(min(v[l0:l0 + lines, 1].min() for v in va[-1:]))
+            # each sub-swath's extent common to the block's lines: a window lies inside one of them (the gaps
+            # between sub-swaths hold finite, non-zero samples, and A's are wider than B's)
+            spans = [(int(v[l0:l0 + lines, 0].max()), int(v[l0:l0 + lines, 1].min())) for v in va]
             for centre in 0.5 * (np.linspace(first, last, bins + 1)[:-1] + np.linspace(first, last, bins + 1)[1:]):
                 c0 = int(centre - window / 2) // quantum * quantum
-                if c0 < lo + quantum or c0 + window > hi - quantum:
+                if not any(c0 >= lo + quantum and c0 + window <= hi - quantum for lo, hi in spans):
                     continue
                 a = da[l0:l0 + lines, c0:c0 + window].astype(np.complex128)
                 b = db[l0:l0 + lines, c0 // factor:(c0 + window) // factor].astype(np.complex128)

@@ -99,11 +99,20 @@ def _band(rng, texture, shift, lines, bandwidth, fs, keep):
     return out
 
 
-def _two_band_rslc(path, pols_a=("HH",), pols_b=("HH",)):
+#: Sub-swaths of the second data window for `_two_band_rslc(subswaths=True)`, in band-B samples (x 8 for A). The
+#: test's second range bin, A samples [2560, 3584), straddles the gap at [2640, 2728).
+SUBSWATHS_B = [(1, 230), (241, 330), (341, 512)]
+
+
+def _two_band_rslc(path, pols_a=("HH",), pols_b=("HH",), subswaths=False):
     """The synthetic two-band RSLC, written to `path`.
 
     `pols_a` / `pols_b` list each band's polarizations in the product's order:
     HH images the shared ground texture, any other one an unrelated texture.
+    `subswaths` splits the second data window's swath into `SUBSWATHS_B`; the
+    first window has data in the first sub-swath only. The gaps keep their
+    speckle (real RSLCs' gaps hold finite, non-zero samples): only the masks
+    say they are invalid.
     """
     rng = np.random.default_rng(3)
     lines, width_b, factor = 1280, 512, 8
@@ -136,13 +145,20 @@ def _two_band_rslc(path, pols_a=("HH",), pols_b=("HH",)):
             g["slantRange"] = grid.starting_range + np.arange(data.shape[1]) * spacing
             g["processedCenterFrequency"] = 1239e6 if name == "A" else 1293.5e6
             g["processedRangeBandwidth"] = bw
-            for p in pols:
-                g[p] = data if p == "HH" else cross[name]
             n = data.shape[1]
             valid = _swath(lines, 0, n)
             valid[640:, 0] = factor if name == "A" else 1       # the data window changes at line 640
-            g["numberOfSubSwaths"] = 1
-            g["validSamplesSubSwath1"] = valid.astype(np.uint32)
+            subs = [valid]
+            if subswaths:
+                unit = factor if name == "A" else 1
+                subs = [valid] + [np.zeros((lines, 2), np.int64) for _ in SUBSWATHS_B[1:]]
+                for v, (s, e) in zip(subs, SUBSWATHS_B):
+                    v[640:] = (s * unit, e * unit)
+            for p in pols:
+                g[p] = data if p == "HH" else cross[name]
+            g["numberOfSubSwaths"] = len(subs)
+            for k, v in enumerate(subs, 1):
+                g[f"validSamplesSubSwath{k}"] = v.astype(np.uint32)
     return path
 
 
@@ -183,6 +199,20 @@ def test_band_offset_reads_one_polarization_in_both_bands(tmp_path):
     assert qa.band_offset(path, polarization="HV", **BAND_OFFSET_KW).polarization == "HV"
     with pytest.raises(ValueError, match="VV"):
         qa.band_offset(path, polarization="VV", **BAND_OFFSET_KW)
+
+
+def test_band_offset_reads_the_union_of_sub_swaths(tmp_path):
+    """091D's 2026-10-18 RSLC (P05023) has four sub-swaths: the first spans every line, the other three appear after
+    data-window changes in the frame's last 15% of lines, where gaps split the swath in range. A block's far edge
+    came from the last sub-swath alone, empty ([0, 0]) on 91% of the lines, so no block there could be measured.
+    A window now lies inside one sub-swath on every line of its block, so none straddles a gap: here the second
+    window's second bin does, and is filled from its first."""
+    off = qa.band_offset(_two_band_rslc(tmp_path / "subswaths.h5", subswaths=True), **BAND_OFFSET_KW)
+    assert off.offset.shape == (2, 2) and off.measured.tolist() == [[True, True], [True, False]]
+    np.testing.assert_allclose(off.offset[0], 2 * qa.CLOCK_PERIOD_M, atol=0.35)
+    np.testing.assert_allclose(off.offset[1], 5 * qa.CLOCK_PERIOD_M, atol=0.35)
+    v = [np.array([[0, 0], [5, 9], [0, 0]]), np.array([[0, 0], [12, 20], [3, 7]])]
+    np.testing.assert_array_equal(qa._swath_extent(v), [[0, 0], [5, 20], [3, 7]])
 
 
 def test_band_offset_needs_band_b(tmp_path):
