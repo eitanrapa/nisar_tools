@@ -12,6 +12,14 @@ with its two model-driven sources:
   at near and far range; azimuth shift from the along-track TEC
   gradient. **Metres** of slant range (a few metres for a dawn pass, up to
   about 10 m for an evening one) and 0.1-0.2 ms of azimuth time.
+  The azimuth shift has two models (`tec_azimuth`). `"isce3"` is v0.25.16's:
+  the vertical TEC rate along the swath-following pierce-point track taken
+  as the rate within a target's aperture, no slant mapping, and |v_sat|^2 for
+  the FM rate's v_eff^2 -- 11-31 % too large in a focused simulation.
+  `"aperture"` takes the rate over the target's own aperture: its pierce
+  point moves at u |v| (u, the share of the line of sight below the shell),
+  the slant mapping is the range correction's, and v_eff^2 comes from the
+  range acceleration. A focused simulation agrees with it to 0.1 %.
 
 Both only move *where* a map pixel samples the RSLC: ISCE3 flattens with the
 uncorrected range, so neither enters the GSLC phase through the flattening.
@@ -176,11 +184,75 @@ def topside_flagged(tec, ref_epoch, start, stop):
     return bool(np.any(np.concatenate([np.asarray(tec[k])[a:b] for k in keys])))
 
 
-def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=False):
+#: Height of the thin shell on which IMAGEN places its pierce points (452-456 km above WGS84 in the 2026 TEC
+#: files), used when a file carries no pierce-point coordinates.
+IPP_SHELL_HEIGHT = 450e3
+#: `tec_luts`' azimuth models.
+TEC_AZIMUTH = ("isce3", "aperture")
+
+
+def _ipp_shell_height(tec, keep):
+    """Median ellipsoidal height (m) of the file's pierce points over the kept samples, else `IPP_SHELL_HEIGHT`."""
+    keys = [f"{c}Ipp{s}" for s in ("Nr", "Fr") for c in "xyz"]
+    if not all(k in tec for k in keys):
+        return IPP_SHELL_HEIGHT
+    heights = []
+    for s in ("Nr", "Fr"):
+        xyz = np.column_stack([np.asarray(tec[f"{c}Ipp{s}"], float) for c in "xyz"])[keep]
+        good = np.linalg.norm(xyz, axis=1) > radar.WGS84_A / 2       # invalidCoordinates (0) and other non-positions
+        if good.any():
+            heights.append(radar.xyz_to_lonlat(xyz[good])[:, 2])
+    return float(np.median(np.concatenate(heights))) if heights else IPP_SHELL_HEIGHT
+
+
+def _aperture_geometry(t, srange, orbit, grid, center_frequency, shell_height, dt=0.5):
+    """`(rate factor, azimuth FM rate [Hz/s])` of the zero-Doppler target at `(t, srange)` on the ellipsoid.
+
+    The rate factor turns the vertical TEC rate along the swath-following pierce-point track (what the TEC file's
+    samples follow) into the slant TEC rate over the target's own aperture: `1 / cos(incidence)` (the range
+    correction's slant mapping) times the along-track speed of the target's pierce point (`u |v|`, u the share of
+    the line of sight below the shell) over that of the swath-following one (~0.96 |v|). The FM rate is
+    `-2 fc v_eff^2 / (c R)` with `v_eff^2 = |v|^2 + (s - T) . a`, the target's range acceleration times R
+    (`v_sat v_ground` on a sphere).
+    """
+    def target(ti):
+        llh, _ = radar.rdr2geo([ti], [srange], orbit, height=0.0, wavelength=grid.wavelength,
+                               look_side=grid.look_side)
+        return radar.lonlat_to_xyz(llh[0, 0], llh[0, 1], llh[0, 2])
+
+    def pierce(sat, tgt):
+        d = sat - tgt
+        r_shell = np.linalg.norm(tgt) + shell_height
+        td, dd = tgt @ d, d @ d
+        u = (-td + np.sqrt(td ** 2 - dd * (tgt @ tgt - r_shell ** 2))) / dd
+        return tgt + u * d, u
+
+    t0, t1 = max(t - dt, orbit.start_time), min(t + dt, orbit.end_time)
+    sat, vel = orbit.interpolate(np.array(t))
+    sat0, vel0 = orbit.interpolate(np.array(t0))
+    sat1, vel1 = orbit.interpolate(np.array(t1))
+    acc = (vel1 - vel0) / (t1 - t0)
+    tgt = target(t)
+    los = sat - tgt
+    v_eff2 = vel @ vel + los @ acc
+    fm_rate = -2.0 * v_eff2 * center_frequency / (radar.SPEED_OF_LIGHT * np.linalg.norm(los))
+    along = vel / np.linalg.norm(vel)
+    _, u = pierce(sat, tgt)
+    p0, _ = pierce(sat0, target(t0))
+    p1, _ = pierce(sat1, target(t1))
+    swath_speed = (p1 - p0) @ along / (t1 - t0)
+    rate_factor = u * (vel @ along) / swath_speed / np.cos(_incidence(t, srange, grid, orbit))
+    return float(rate_factor), float(fm_rate)
+
+
+def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=False, tec_azimuth="isce3"):
     """`tec_lut2d_from_json_{az,srg}`: `(azimuth LUT [s], range LUT [m])`.
 
-    `total_only` takes the total TEC rather than total minus topside.
+    `total_only` takes the total TEC rather than total minus topside. `tec_azimuth` is the azimuth model
+    (`TEC_AZIMUTH`; module docstring): `"isce3"` (v0.25.16's) or `"aperture"` (the target's own aperture).
     """
+    if tec_azimuth not in TEC_AZIMUTH:
+        raise ValueError(f"tec_azimuth must be one of {TEC_AZIMUTH}, not {tec_azimuth!r}")
     with open(json_path) as fh:
         tec = json.load(fh)
 
@@ -206,12 +278,19 @@ def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=F
     spacing = (t_keep[-1] - t_keep[0]) / (t_keep.size - 1)
     t_stag = t_keep[1:] - spacing / 2
     gradient = np.diff(sub, axis=0) / spacing
-    _, vel = orbit.interpolate(t_stag)
-    speed = np.linalg.norm(vel, axis=1)
-    fm_rate = np.outer(-2.0 * speed ** 2 * (center_frequency / radar.SPEED_OF_LIGHT),
-                       1.0 / np.array(rg_vec))
+    if tec_azimuth == "aperture":
+        shell = _ipp_shell_height(tec, keep)
+        geo = np.array([[_aperture_geometry(t, rg, orbit, grid, center_frequency, shell) for rg in rg_vec]
+                        for t in t_stag])
+        rate, fm_rate = geo[..., 0], geo[..., 1]
+    else:
+        _, vel = orbit.interpolate(t_stag)
+        speed = np.linalg.norm(vel, axis=1)
+        fm_rate = np.outer(-2.0 * speed ** 2 * (center_frequency / radar.SPEED_OF_LIGHT),
+                           1.0 / np.array(rg_vec))
+        rate = 1.0
     delay = (-2.0 * K_IONO / (radar.SPEED_OF_LIGHT * fm_rate * center_frequency)
-             * gradient * TECU)
+             * gradient * rate * TECU)
     az = radar.LUT2d.from_coords(rg_vec, t_stag, delay)
     return az, srg
 
@@ -238,6 +317,7 @@ class TimingCorrections:
     solid_earth_tides: bool = False
     total_tec_only: bool = False
     ionosphere_range: radar.LUT2d = None
+    tec_azimuth: str = None
 
     @property
     def az_vec(self):
@@ -251,14 +331,16 @@ class TimingCorrections:
 
 
 def compute_timing_corrections(radar_grid, orbit, center_frequency, dem=None,
-                               tec_file=None, solid_earth_tides=True, check_topside=False):
+                               tec_file=None, solid_earth_tides=True, check_topside=False, tec_azimuth="isce3"):
     """`AzSrgCorrections` for one frequency's radar grid.
 
     `dem` is a `nisar_tools.dem.DEMInterpolator` for the SET
     ground positions (`None` = ellipsoid). `check_topside` takes the total TEC
     alone where a topside sample over the grid is flagged low quality
     (`topside_flagged`, ISCE3's develop branch; v0.25.16 subtracts it
-    unchecked). Returns `TimingCorrections`.
+    unchecked). `tec_azimuth` is the azimuth ionospheric model (`tec_luts`):
+    `"isce3"` (v0.25.16's, the default, as ASF's GSLCs) or `"aperture"`.
+    Returns `TimingCorrections`.
     """
     scaled = decimated_radar_grid(radar_grid, orbit)
     out = TimingCorrections(grid=scaled, tec_file=str(tec_file) if tec_file else None,
@@ -290,7 +372,9 @@ def compute_timing_corrections(radar_grid, orbit, center_frequency, dem=None,
             with open(tec_file) as fh:
                 out.total_tec_only = topside_flagged(json.load(fh), radar_grid.ref_epoch,
                                                      out.az_vec[0], out.az_vec[-1])
-        az_tec, rg_tec = tec_luts(tec_file, center_frequency, orbit, radar_grid, total_only=out.total_tec_only)
+        out.tec_azimuth = tec_azimuth
+        az_tec, rg_tec = tec_luts(tec_file, center_frequency, orbit, radar_grid, total_only=out.total_tec_only,
+                                  tec_azimuth=tec_azimuth)
         if set_rg is None:
             out.azimuth, out.slant_range = az_tec, rg_tec
             out.ionosphere_range = rg_tec

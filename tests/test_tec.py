@@ -194,3 +194,132 @@ def test_the_ionospheric_part_of_the_range_correction_is_kept_apart(tmp_path):
                                tides.slant_range.data - tides.arrays["slantRangeSolidEarthTides"], atol=1e-12)
     t, r = grid.sensing_mid, 0.5 * (grid.starting_range + grid.end_range)
     assert tides.ionosphere_range.eval(t, r) == pytest.approx(plain.slant_range.eval(t, r), rel=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# The azimuth shift against a focused simulation
+# ---------------------------------------------------------------------------
+WGS84_A, WGS84_B = 6378137.0, 6356752.314245
+GM = 3.986004418e14
+
+
+class _Pass:
+    """A NISAR-like L-band pass, simulated independently of the code under test: a circular orbit (no Earth
+    rotation) in the frame the code takes as ECEF, zero-Doppler targets on the WGS84 ellipsoid, and a thin
+    ionospheric shell whose vertical TEC grows linearly along the orbit."""
+
+    fc = 1.2575e9
+
+    def __init__(self, shell_height, gradient):
+        self.radius = WGS84_A + 747e3
+        self.omega = np.sqrt(GM / self.radius ** 3)
+        inc = np.radians(98.0)
+        self.e1, self.e2 = np.array([1.0, 0.0, 0.0]), np.array([0.0, np.cos(inc), np.sin(inc)])
+        self.shell, self.gradient = shell_height, gradient    # m; TECU per m along the orbit at the shell
+        self.t0 = 300.0                                        # s since the epoch: the scene centre
+        self.epoch = np.datetime64("2026-06-22T00:00:00", "ns")
+
+    def state(self, t):
+        a = self.omega * np.asarray(t, dtype=float)[..., None]
+        pos = self.radius * (np.cos(a) * self.e1 + np.sin(a) * self.e2)
+        vel = self.radius * self.omega * (-np.sin(a) * self.e1 + np.cos(a) * self.e2)
+        return pos, vel
+
+    def target(self, t, srange):
+        """The zero-Doppler point at `srange` on the ellipsoid, left of the track."""
+        from scipy.optimize import brentq
+        s, v = self.state(t)
+        vhat = v / np.linalg.norm(v)
+        down = -(s - (s @ vhat) * vhat)
+        down /= np.linalg.norm(down)
+        left = np.cross(vhat, down)
+
+        def x(alpha):
+            return s + srange * (np.cos(alpha) * down + np.sin(alpha) * left)
+
+        def f(alpha):
+            p = x(alpha)
+            return (p[0] ** 2 + p[1] ** 2) / WGS84_A ** 2 + p[2] ** 2 / WGS84_B ** 2 - 1.0
+
+        return x(brentq(f, 1e-3, np.pi / 2 - 1e-3, xtol=1e-14))
+
+    def pierce(self, sat, tgt):
+        d = sat - tgt
+        r = np.linalg.norm(tgt) + self.shell
+        td, dd = tgt @ d, d @ d
+        u = (-td + np.sqrt(td ** 2 - dd * (tgt @ tgt - r ** 2))) / dd
+        return tgt + u * d
+
+    def vtec(self, p):
+        return 10.0 + self.gradient * (WGS84_A + self.shell) * np.arctan2(p @ self.e2, p @ self.e1)
+
+    def cos_incidence(self, sat, tgt):
+        normal = np.array([tgt[0] / WGS84_A ** 2, tgt[1] / WGS84_A ** 2, tgt[2] / WGS84_B ** 2])
+        los = sat - tgt
+        return normal @ los / (np.linalg.norm(normal) * np.linalg.norm(los))
+
+    def orbit(self):
+        times = np.arange(self.t0 - 250.0, self.t0 + 250.5, 1.0)
+        pos, vel = self.state(times)
+        return radar.Orbit(times, pos, vel, self.epoch)
+
+    def grid(self, near, far, spacing=10.0, prf=1000.0):
+        width = int(round((far - near) / spacing)) + 1
+        return radar.RadarGrid(self.t0 - 5.0, radar.SPEED_OF_LIGHT / self.fc, prf, near, spacing, "left",
+                               int(10 * prf), width, self.epoch)
+
+    def tec_file(self, path, near, far):
+        """IMAGEN-like TEC samples every 10 s at the swath-following pierce points of `near` and `far` range."""
+        times = np.arange(self.t0 - 240.0, self.t0 + 240.5, 10.0)
+        content = {"utc": [str(self.epoch + np.timedelta64(int(round(t * 1e9)), "ns")) for t in times]}
+        for key, srange in (("Nr", near), ("Fr", far)):
+            ipps = np.array([self.pierce(self.state(t)[0], self.target(t, srange)) for t in times])
+            content[f"totTec{key}"] = [float(self.vtec(p)) for p in ipps]
+            content[f"topTec{key}"] = [0.0] * len(times)
+            for i, c in enumerate("xyz"):
+                content[f"{c}Ipp{key}"] = list(map(float, ipps[:, i]))
+        path.write_text(json.dumps(content))
+        return path
+
+    def focused_shift(self, srange, aperture=2.5, prf=2000.0):
+        """Azimuth shift (s) of the target at (t0, srange): its echoes through the ionosphere, focused with the
+        ionosphere-free reference of the same target displaced in time, peak located."""
+        from scipy.optimize import minimize_scalar
+        c = radar.SPEED_OF_LIGHT
+        tgt = self.target(self.t0, srange)
+        eta = self.t0 + np.arange(-aperture / 2, aperture / 2, 1.0 / prf)
+        sats, _ = self.state(eta)
+        ranges = np.linalg.norm(sats - tgt, axis=1)
+        mapping = 1.0 / self.cos_incidence(self.state(self.t0)[0], tgt)
+        stec = np.array([self.vtec(self.pierce(s, tgt)) for s in sats]) * mapping
+        echo = np.hanning(eta.size) * np.exp(-4j * np.pi * self.fc / c * (ranges - K_IONO * TECU * stec / self.fc ** 2))
+
+        def response(tau):
+            shifted = np.linalg.norm(self.state(eta - tau)[0] - tgt, axis=1)
+            return -abs(np.sum(echo * np.exp(4j * np.pi * self.fc / c * shifted)))
+
+        coarse = np.arange(-5e-3, 5e-3, 2e-5)
+        tau0 = coarse[np.argmin([response(t) for t in coarse])]
+        return minimize_scalar(response, bounds=(tau0 - 4e-5, tau0 + 4e-5), method="bounded",
+                               options={"xatol": 1e-10}).x
+
+
+def test_the_aperture_azimuth_shift_matches_a_focused_simulation(tmp_path):
+    """The "aperture" model is the shift a focused target shows; v0.25.16's ("isce3") overstates it (the
+    swath-following TEC rate for the rate within an aperture, no slant mapping, |v_sat|^2 for v_eff^2)."""
+    near, far = 880e3, 1000e3
+    sim = _Pass(shell_height=400e3, gradient=4e-5)
+    path = sim.tec_file(tmp_path / "tec.json", near, far)
+    orbit, grid = sim.orbit(), sim.grid(near, far)
+    luts = {m: tec_luts(path, sim.fc, orbit, grid, tec_azimuth=m)[0] for m in ("aperture", "isce3")}
+    for srange in (near, far):
+        expected = sim.focused_shift(srange)
+        assert abs(expected) > 3e-4                  # several pulses at NISAR's PRF
+        assert luts["aperture"].eval(sim.t0, srange) / expected == pytest.approx(1.0, abs=0.01), srange
+        assert luts["isce3"].eval(sim.t0, srange) / expected > 1.05, srange
+
+
+def test_an_unknown_azimuth_model_is_refused(tmp_path):
+    orbit, grid = rs.orbit(), rs.radar_grid()
+    with pytest.raises(ValueError, match="tec_azimuth"):
+        tec_luts(_tec_file(tmp_path, lambda k: 10.0), FREQ, orbit, grid, tec_azimuth="swath")

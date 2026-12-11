@@ -123,7 +123,13 @@ The pixel fixes change the phase, so both dates of a pair must use them, and nev
 spline window (ISCE3's is one node off, and never reads the first row or column), the Doppler table read at
 zero-Doppler coordinates (ISCE3 writes it over beam-centre times, about 2 s earlier, and labels them zero-Doppler),
 and, with a TEC file, the total TEC alone where the file flags a topside sample over the frame as low quality
-(v0.25.16 subtracts the topside TEC unchecked; ISCE3's development branch falls back the same way).
+(v0.25.16 subtracts the topside TEC unchecked; ISCE3's development branch falls back the same way) and the azimuth
+ionospheric shift from the target's own aperture. v0.25.16's azimuth shift takes the vertical TEC rate along the
+swath-following pierce points for the rate within an aperture, leaves out the slant mapping the range correction
+applies, and uses |v_sat|^2 for the FM rate's v_eff^2: in a focused simulation it is 31 % too large at 880 km of
+slant range and 11 % at 1000 km, where the aperture model is within 0.02 %. Production GSLCs apply up to ~0.2 ms, so
+the difference is up to ~0.05 ms (~0.3 m along track, ~0.3 rad through the Doppler carrier). `tec_azimuth`
+(`"isce3"` or `"aperture"`) picks the model directly.
 `GSLC.pixel_convention` reads which a GSLC has, and `GSLCStack.from_gslcs` refuses a mix.
 
 One departure is always there: the port reads the RSLC's last line and range sample, which ISCE3 drops, so along the

@@ -465,7 +465,7 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
                  epsg=None, bounds=None, like=None, posting=None, snap=240.0,
                  orbit_file=None, tec_file=None, solid_earth_tides=True,
                  flatten=True, registration=None, range_shift=None, azimuth_shift=None,
-                 isce3_compatible="pixels", block_size=1024, workers=None, granule_id=None,
+                 isce3_compatible="pixels", tec_azimuth=None, block_size=1024, workers=None, granule_id=None,
                  dem_description=None, overwrite=False, log=print):
     """Geocode an RSLC into a NISAR L2 GSLC HDF5 file. Returns the output path.
 
@@ -550,8 +550,14 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
           timing corrections clamped at their table's edge (ISCE3 skips them
           there, leaving pixels near the swath edge uncorrected or NaN), and
           the total TEC alone where the TEC file flags a topside sample over
-          the frame (ISCE3 v0.25.16 subtracts it unchecked).
+          the frame (ISCE3 v0.25.16 subtracts it unchecked), and the azimuth
+          ionospheric shift from the target's own aperture (`tec_azimuth`
+          "aperture"; ISCE3's is 11-31 % too large).
           Geocode both dates of a pair this way, never with an ASF GSLC.
+    tec_azimuth : {None, "isce3", "aperture"}
+        The azimuth ionospheric model when a `tec_file` is given
+        (`nisar_tools.corrections`). None: "aperture" with
+        `isce3_compatible=False`, else "isce3" (ASF's pixels).
     block_size : int
         Output block edge in pixels; rounded to a multiple of the 512 chunk.
     workers : int, optional
@@ -590,6 +596,8 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
     if isce3_compatible not in (True, False, "pixels"):
         raise ValueError(f"isce3_compatible must be True, False or 'pixels', not {isce3_compatible!r}")
     fix_metadata, fix_pixels = isce3_compatible is not True, isce3_compatible is False
+    if tec_azimuth is None:
+        tec_azimuth = "aperture" if fix_pixels else "isce3"
     grids = _product_grids(rslc, freq_pols, epsg, bounds, posting, snap)
     # ISCE3's metadata postings (RunConfig.prep_geocode_metadata): 500 m cubes and 1 km LUTs, or on a geographic
     # grid 0.005 and 0.01 degrees, where a missing elif gives ISCE3's cubes 0.01 too
@@ -617,7 +625,8 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
             grid = rslc.radar_grid(freq)
             corrections[freq] = compute_timing_corrections(
                 grid, orbit, rslc.center_frequency(freq), dem=dem_interp,
-                tec_file=tec_file, solid_earth_tides=solid_earth_tides, check_topside=fix_pixels)
+                tec_file=tec_file, solid_earth_tides=solid_earth_tides, check_topside=fix_pixels,
+                tec_azimuth=tec_azimuth)
             _write_timing_corrections(f, freq, corrections[freq])
             # ISCE3 samples every band's exception mask at the first band's pixels
             bands = ([freq] if fix_metadata else list(freq_pols) if freq == first else []) if has_exception else []
@@ -748,6 +757,11 @@ def _write_timing_corrections(f, freq, corr):
             items.append((name, np.asarray(corr.arrays[name], np.float64),
                           {"units": units[name], "_FillValue": np.nan}))
     for name, value, attrs in items:
+        if name == "azimuthIonosphere" and corr.tec_azimuth:
+            attrs["description"] = np.bytes_(
+                "ISCE3 v0.25.16's model" if corr.tec_azimuth == "isce3" else
+                "from the target's own aperture (pierce-point rate, slant mapping, FM rate from the range "
+                "acceleration)")
         ds = group.create_dataset(name, data=value)
         for k, v in attrs.items():
             ds.attrs[k] = v
