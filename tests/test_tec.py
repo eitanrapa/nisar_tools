@@ -105,6 +105,28 @@ def test_a_flagged_topside_sample_over_the_frame_leaves_the_total_tec(tmp_path):
     assert np.all(checked.slant_range.data > plain.slant_range.data)    # the topside's 3 TECU back in
 
 
+
+def test_tec_below_the_satellite_is_floored_at_zero_when_checked(tmp_path):
+    """Where the topside TEC exceeds the total, ISCE3 delays the range by a negative amount; the checked corrections
+    (`isce3_compatible=False`) take no delay there, and leave the rest alone."""
+    from nisar_tools.corrections import compute_timing_corrections
+
+    orbit, grid = rs.orbit(), rs.radar_grid()
+    path = _tec_file(tmp_path, lambda k: -1.5)
+    az, plain = tec_luts(path, FREQ, orbit, grid)
+    az_floored, floored = tec_luts(path, FREQ, orbit, grid, floor=True)
+    assert (plain.data < 0).all()
+    assert (floored.data == 0.0).all() and (az_floored.data == 0.0).all()
+    checked = compute_timing_corrections(grid, orbit, FREQ, tec_file=path, solid_earth_tides=False, check_topside=True)
+    assert (checked.slant_range.data == 0.0).all()
+    unchecked = compute_timing_corrections(grid, orbit, FREQ, tec_file=path, solid_earth_tides=False)
+    assert (unchecked.slant_range.data < 0).all()                    # ISCE3's pixels, negative delay and all
+
+    path = _tec_file(tmp_path, lambda k: 12.0 + 0.2 * k)                # positive everywhere: the floor changes nothing
+    for a, b in zip(tec_luts(path, FREQ, orbit, grid), tec_luts(path, FREQ, orbit, grid, floor=True)):
+        np.testing.assert_array_equal(a.data, b.data)
+
+
 # -- finding and fetching the file --------------------------------------------------
 def _entry(name, start, end, private_too=True):
     base = "https://nisar.asf.earthdatacloud.nasa.gov"

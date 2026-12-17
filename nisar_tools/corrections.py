@@ -245,11 +245,14 @@ def _aperture_geometry(t, srange, orbit, grid, center_frequency, shell_height, d
     return float(rate_factor), float(fm_rate)
 
 
-def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=False, tec_azimuth="isce3"):
+def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=False, tec_azimuth="isce3",
+             floor=False):
     """`tec_lut2d_from_json_{az,srg}`: `(azimuth LUT [s], range LUT [m])`.
 
     `total_only` takes the total TEC rather than total minus topside. `tec_azimuth` is the azimuth model
     (`TEC_AZIMUTH`; module docstring): `"isce3"` (v0.25.16's) or `"aperture"` (the target's own aperture).
+    `floor` sets the TEC below the satellite to zero where the topside TEC exceeds the total. NISAR's TEC files
+    hold such samples, mostly unflagged, and ISCE3 turns them into a negative delay.
     """
     if tec_azimuth not in TEC_AZIMUTH:
         raise ValueError(f"tec_azimuth must be one of {TEC_AZIMUTH}, not {tec_azimuth!r}")
@@ -257,8 +260,9 @@ def tec_luts(json_path, center_frequency, orbit, grid, margin=40.0, total_only=F
         tec = json.load(fh)
 
     def tec_of(key):
-        total = np.array(tec[f"totTec{key}"])
-        return total if total_only else total - np.array(tec[f"topTec{key}"])
+        total = np.array(tec[f"totTec{key}"], float)
+        below = total if total_only else total - np.array(tec[f"topTec{key}"], float)
+        return np.maximum(below, 0.0) if floor else below
     rg_vec = [grid.starting_range, grid.end_range]
 
     # Slant range: delay at near and far range for each TEC sample.
@@ -338,7 +342,9 @@ def compute_timing_corrections(radar_grid, orbit, center_frequency, dem=None,
     ground positions (`None` = ellipsoid). `check_topside` takes the total TEC
     alone where a topside sample over the grid is flagged low quality
     (`topside_flagged`, ISCE3's develop branch; v0.25.16 subtracts it
-    unchecked). `tec_azimuth` is the azimuth ionospheric model (`tec_luts`):
+    unchecked), and floors the TEC below the satellite at zero where the
+    topside exceeds the total (`tec_luts(floor=)`; both ISCE3 versions keep the
+    negative delay). `tec_azimuth` is the azimuth ionospheric model (`tec_luts`):
     `"isce3"` (v0.25.16's, the default, as ASF's GSLCs) or `"aperture"`.
     Returns `TimingCorrections`.
     """
@@ -374,7 +380,7 @@ def compute_timing_corrections(radar_grid, orbit, center_frequency, dem=None,
                                                      out.az_vec[0], out.az_vec[-1])
         out.tec_azimuth = tec_azimuth
         az_tec, rg_tec = tec_luts(tec_file, center_frequency, orbit, radar_grid, total_only=out.total_tec_only,
-                                  tec_azimuth=tec_azimuth)
+                                  tec_azimuth=tec_azimuth, floor=check_topside)
         if set_rg is None:
             out.azimuth, out.slant_range = az_tec, rg_tec
             out.ionosphere_range = rg_tec
