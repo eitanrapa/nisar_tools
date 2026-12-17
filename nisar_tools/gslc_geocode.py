@@ -162,15 +162,16 @@ class RegistrationField:
     Evaluated bilinearly; beyond the grid, the nearest edge node. The field
     must be finite everywhere -- fill gaps before building one.
 
-    **What it is for.** Two GSLCs geocoded independently are registered only
-    as well as their geolocation agrees, and ASF's per-date ionospheric
-    geolocation correction (from the global TEC map) can disagree with the
-    radar by metres -- about a resolution cell, which halves the pair's
-    coherence. The GUNW resamples its secondary to offsets ("rubbersheeting":
-    a dense field, or, in the solid-earth PR products, one quadratic per frame
-    fitted to the dense offsets); this is the same thing for a GSLC: geocode
-    the secondary at its geometric position plus the measured offsets, while
-    the phase is still flattened by the geometric range.
+    **What it is for.** Two GSLCs geocoded independently are registered only as
+    well as their geolocation agrees, and each date's own corrections (orbit,
+    tides, the TEC file's ionosphere) leave them apart. In 34 pairs of one
+    frame, as ASF makes them, that was 0.7 m in the median and up to 4.2 m, and
+    it cost a pair up to half its coherence (5 % in the median). The GUNW
+    resamples its secondary to offsets ("rubbersheeting": a dense field, or, in
+    the solid-earth PR products, one quadratic per frame fitted to the dense
+    offsets); this is the same thing for a GSLC: geocode the secondary at its
+    geometric position plus the measured offsets, while the phase is still
+    flattened by the geometric range.
 
     **The carrier.** NISAR keeps the ~950 Hz Doppler carrier in its SLCs, so
     sampling a pixel `dt` further along track changes its phase by

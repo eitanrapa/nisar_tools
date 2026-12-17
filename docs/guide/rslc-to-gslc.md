@@ -40,9 +40,14 @@ dem, **kwargs)` is the same call.
 
 ## Registering a secondary
 
-Two GSLCs geocoded independently are registered only as well as their geolocation agrees. ASF's per-date ionospheric
-geolocation corrections, computed from a global TEC model, can disagree between two dates by about a resolution cell,
-which costs coherence.
+Two GSLCs geocoded independently are registered only as well as their geolocation agrees, and each date's own
+corrections (orbit, tides, the TEC file's ionosphere) leave them apart. In 34 pairs of one frame, as ASF makes them,
+the two dates lay 0.7 m apart in the median and up to 4.2 m. Registered, their median coherence went from 0.48 to 0.55,
+and that of the worst pair from 0.28 to 0.61.
+
+The TEC correction is still worth applying. Without it the same pairs lay further apart (1.4 m in the median), and
+their coherence was lower in 12 pairs and higher in 7. So geocode the reference date with its TEC file, and register
+every secondary to it as below. Where no offsets can be measured, geocode each date with its own TEC file.
 
 `geocode_rslc(registration=...)` fixes this: it geocodes the secondary at its geometric position plus measured offsets,
 while the phase is still flattened by the geometric range. That is the GSLC counterpart of the "rubbersheeting" that
@@ -120,17 +125,18 @@ on band B's grid; the cube's ground-track velocity uses its own `rdr2geo` tolera
 statistics of complex metadata layers (the crosstalk) are written as real numbers, not complex ones.
 
 The pixel fixes change the phase, so both dates of a pair must use them, and never with an ASF GSLC: a centred DEM
-spline window (ISCE3's is one node off, and never reads the first row or column), the Doppler table read at
-zero-Doppler coordinates (ISCE3 writes it over beam-centre times, about 2 s earlier, and labels them zero-Doppler),
-and, with a TEC file, the total TEC alone where the file flags a topside sample over the frame as low quality
-(v0.25.16 subtracts the topside TEC unchecked; ISCE3's development branch falls back the same way) and the azimuth
-ionospheric shift from the target's own aperture. v0.25.16's azimuth shift takes the vertical TEC rate along the
-swath-following pierce points for the rate within an aperture, leaves out the slant mapping the range correction
-applies, and uses |v_sat|^2 for the FM rate's v_eff^2: in a focused simulation it is 31 % too large at 880 km of
-slant range and 11 % at 1000 km, where the aperture model is within 0.02 %. Production GSLCs apply up to ~0.2 ms, so
-the difference is up to ~0.05 ms (~0.3 m along track, ~0.3 rad through the Doppler carrier). `tec_azimuth`
-(`"isce3"` or `"aperture"`) picks the model directly.
-`GSLC.pixel_convention` reads which a GSLC has, and `GSLCStack.from_gslcs` refuses a mix.
+spline window (ISCE3's is one node off, and never reads the first row or column), the Doppler table read at zero-Doppler
+coordinates (ISCE3 writes it over beam-centre times, about 2 s earlier, and labels them zero-Doppler), and, with a TEC
+file, the total TEC alone where the file flags a topside sample over the frame as low quality (v0.25.16 subtracts the
+topside TEC unchecked; ISCE3's development branch falls back the same way), no delay where the topside TEC exceeds the
+total (both ISCE3 versions turn that into a negative delay, and NISAR's TEC files hold such samples, mostly unflagged),
+and the azimuth ionospheric shift from the target's own aperture. v0.25.16's azimuth shift takes the vertical TEC rate
+along the swath-following pierce points for the rate within an aperture, leaves out the slant mapping the range
+correction applies, and uses |v_sat|^2 for the FM rate's v_eff^2: in a focused simulation it is 31 % too large at 880 km
+of slant range and 11 % at 1000 km, where the aperture model is within 0.02 %. Production GSLCs apply up to ~0.2 ms, so
+the difference is up to ~0.05 ms (~0.3 m along track, ~0.3 rad through the Doppler carrier). `tec_azimuth` (`"isce3"` or
+`"aperture"`) picks the model directly. `GSLC.pixel_convention` reads which a GSLC has, and `GSLCStack.from_gslcs`
+refuses a mix.
 
 One departure is always there: the port reads the RSLC's last line and range sample, which ISCE3 drops, so along the
 far-range edge a ribbon about a pixel wide is finite here and NaN in ASF's products, with mask 0 in both.
