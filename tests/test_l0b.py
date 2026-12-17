@@ -425,6 +425,22 @@ def test_empty_echoes_leave_the_phase_to_the_sub_swath_limits(tmp_path, table):
     assert pt.phase_source == "sub-swaths" and pt.table_phase == 64 and np.max(np.abs(pt.corrected - true)) < 1e-9
 
 
+def test_the_phase_is_read_where_the_l0b_holds_echoes(tmp_path, table):
+    """The lines an L0B lost are empty ones in their place, and they can fill the middle of it."""
+    path, true = _leakage_l0b(tmp_path / "filled.h5", table, gap_phase=64)
+    empty = slice(250, 1000)
+    with h5py.File(path, "r+") as f:
+        tx = f["science/LSAR/RRSD/swaths/frequencyA/txH"]
+        tx["calType"][empty] = 255
+        tx["rxH/HH"][empty] = 0
+        for i in range(5):
+            tx[f"validSamplesSubSwath{i + 1}"][empty] = np.iinfo(np.uint32).max
+    lp = l0b.tx_leakage_phase(path)
+    assert lp.phase == 64 and lp.clear and lp.pulses == 200
+    gp = l0b.tx_gap_phase(path, count=150)
+    assert gp.phase == 64 and gp.match > 0.98 and gp.pulses > 50
+
+
 def test_a_slip_through_either_end_of_the_l0b_is_still_a_slip(tmp_path, table):
     """An L0B starts and ends mid-datatake, so a run of mislabelled tags can begin at its first echo or end at its last."""
     true = _true_times(30000, 1000.0, table)

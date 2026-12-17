@@ -348,6 +348,22 @@ class PulseTiming:
         return "\n".join(lines + ([] if not self.ok else ["  every echo matches the table"]))
 
 
+def _mid_lines(tx, count):
+    """The `count` lines in a row nearest the middle of a transmit group that hold the most echoes, as a slice.
+
+    An L0B keeps the lines it lost as empty ones (`calType` 255), and they can fill the middle of a datatake.
+    """
+    n = tx["rangeLineIndex"].shape[0]
+    middle = max(0, n // 2 - count // 2)
+    if n <= count or "calType" not in tx:
+        return slice(middle, min(n, middle + count))
+    echoes = np.cumsum(np.r_[0, tx["calType"][()] != 255])
+    held = echoes[count:] - echoes[:-count]                 # by the lines from each one on
+    fullest = np.flatnonzero(held == held.max())
+    first = int(fullest[np.argmin(np.abs(fullest - middle))])
+    return slice(first, first + count)
+
+
 @dataclasses.dataclass
 class GapPhase:
     """`tx_gap_phase`'s answer: the PRI table's phase the radar flew, and how well it predicts the gaps."""
@@ -380,7 +396,7 @@ def tx_gap_phase(source, frequency="A", count=519, tolerance=3.0, tx=None):
     source : str, Path or h5py.File
         An L0B, as for `pulse_timing`.
     count : int
-        Pulses read, from the middle of the datatake.
+        Pulses read, nearest the middle of the datatake where it holds echoes.
     tolerance : float
         Samples within which a gap counts as predicted.
 
@@ -396,9 +412,7 @@ def tx_gap_phase(source, frequency="A", count=519, tolerance=3.0, tx=None):
         tx = band[tx or sorted(k for k in band if k.startswith("tx"))[0]]
         table = np.atleast_1d(np.asarray(tx["PRISequence"][()], float))
         lines = tx["rangeLineIndex"]
-        n = lines.shape[0]
-        first = max(0, n // 2 - count // 2)
-        sel = slice(first, min(n, first + count))
+        sel = _mid_lines(tx, count)
         line0 = int(lines[0])
         k = np.asarray(lines[sel], np.int64) - line0
         ns = int(np.asarray(tx["numberOfSubSwaths"][()]).ravel()[0])
@@ -494,7 +508,7 @@ def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=None, searc
     source : str, Path or h5py.File
         An L0B, as for `pulse_timing`.
     count : int
-        Echoes read, from the middle of the datatake.
+        Echoes read, nearest the middle of the datatake where it holds any.
     tx : str, optional
         The transmit group, such as `"txH"` (default: the band's first). Its
         own polarization is read, or its first receive channel if that is
@@ -515,9 +529,7 @@ def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=None, searc
         tx = band[tx or sorted(k for k in band if k.startswith("tx"))[0]]
         table = np.atleast_1d(np.asarray(tx["PRISequence"][()], float))
         lines = tx["rangeLineIndex"]
-        n = lines.shape[0]
-        first = max(0, n // 2 - count // 2)
-        sel = slice(first, min(n, first + count))
+        sel = _mid_lines(tx, count)
         line0 = int(lines[0])
         k = np.asarray(lines[sel], np.int64) - line0
         leak = float(tx["chirpDuration"][()]) if leak is None else leak
