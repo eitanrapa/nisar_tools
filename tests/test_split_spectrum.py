@@ -9,6 +9,7 @@ import h5py
 import numpy as np
 import pytest
 import xarray as xr
+from scipy import ndimage
 
 from nisar_tools import split_spectrum as ss
 
@@ -52,9 +53,10 @@ def test_deformation_does_not_reach_the_screen():
     ca, cb = _cells(phi_a, 0.8, F_A, x, y), _cells(phi_b, 0.6, F_B, x, y, kx=6)
     near = np.abs(Y) < 2000.0
     out = ss.split_spectrum_screen(ca, cb, np.where(near, np.nan, phi_a), exclude=near)
-    # against the true ionosphere through the same mask and filter (a 2 km Gaussian takes 2% off
-    # the 60 km sine by itself), so what is left is leakage and unwrapping
-    ref, _ = ss.ionosphere_filter(d, out.sigma.values * 0 + 1.0, out.mask.values, 240.0)
+    # against the true ionosphere through the same mask and filter (the 2 km filter and the 3 km Gaussian after it take
+    # 7% off the 60 km sine by themselves), so what is left is leakage and unwrapping
+    ref, _ = ss.ionosphere_filter(d, out.sigma.values * 0 + 1.0, out.mask.values, 240.0, order=out.attrs["order"])
+    ref = ss._smooth_plane(ref, out.attrs["smooth_m"] / 240.0)
     err = out.screen.values - ref
     err -= np.nanmedian(err)                      # the screen is defined up to a constant
     inner = (np.abs(X - X.mean()) < 15e3)
@@ -87,6 +89,35 @@ def test_filter_keeps_constants_and_fills_holes():
     scr, sig = ss.ionosphere_filter(a, np.full(a.shape, 0.5), m, 240.0)
     np.testing.assert_allclose(scr, 3.0, rtol=1e-12)
     np.testing.assert_allclose(sig, 0.5, rtol=1e-9)      # ISCE3's sigma_out: unchanged for constant sigma
+
+
+def test_the_last_gaussian_keeps_a_plane_to_the_edges_and_is_plain_inside():
+    yy, xx = np.mgrid[0:70, 0:90].astype(float)
+    plane = 1.0 + 0.3 * xx - 0.2 * yy
+    np.testing.assert_allclose(ss._smooth_plane(plane, 12.5), plane, atol=1e-9)     # 3 km at 240 m: all edge
+    a = np.random.default_rng(3).normal(size=plane.shape)
+    a[30:34, 40:47] = np.nan
+    out = ss._smooth_plane(a, 4.0)
+    assert np.isnan(out[30:34, 40:47]).all() and np.isfinite(out[~np.isnan(a)]).all()
+    full = np.random.default_rng(4).normal(size=plane.shape)
+    inner = (slice(12, -12), slice(12, -12))
+    np.testing.assert_allclose(ss._smooth_plane(full, 4.0)[inner],
+                               ndimage.gaussian_filter(full, 4.0, truncate=3.0)[inner], atol=1e-12)
+
+
+def test_the_screen_defaults_to_the_first_order_filter_and_a_3_km_gaussian():
+    x, y, X, Y, psi, d = _scene()
+    phi_a = psi + d
+    phi_b = F_B / F_A * psi + F_A / F_B * d
+    ca, cb = _cells(phi_a, 0.8, F_A, x, y), _cells(phi_b, 0.6, F_B, x, y, kx=6)
+    out = ss.split_spectrum_screen(ca, cb, phi_a)
+    assert out.attrs["order"] == 1 and out.attrs["smooth_m"] == 3000.0
+    filt = ss.split_spectrum_screen(ca, cb, phi_a, smooth_m=None)
+    assert filt.attrs["smooth_m"] == 0.0
+    np.testing.assert_allclose(out.screen.values, ss._smooth_plane(filt.screen.values, 3000.0 / 240.0), atol=1e-12)
+    np.testing.assert_array_equal(out.sigma.values, filt.sigma.values)
+    isce3 = ss.split_spectrum_screen(ca, cb, phi_a, order=0, smooth_m=None)
+    assert isce3.attrs["order"] == 0 and not np.allclose(isce3.screen.values, filt.screen.values)
 
 
 def test_cells_of_both_bands_coincide():

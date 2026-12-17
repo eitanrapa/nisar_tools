@@ -113,9 +113,13 @@ corrected = UnwrappedStack(ds).persist(ws, "unwrapped_iono", ionosphere="split s
   cell's pixels valid. The filter is ISCE3's ionosphere low-pass (outlier rejection from a guide, gap filling,
   inverse-variance-weighted truncated Gaussian), sized in metres. `fill="plane"` fills gaps with a local plane instead
   of ISCE3's zero-order guide, which lags the gradient at a one-sided edge such as a coast along a fault; `fill_m` is
-  the plane's width and `fill_reach_m` how far it may extrapolate. `order=1` makes the final smoothing a weighted local
-  plane as well.
-- The output is a dataset on the cells: `screen` (radians at band A's carrier), ISCE3's `sigma`, the raw `dispersive`
+  the plane's width and `fill_reach_m` how far it may extrapolate. By default the filter's last step is a weighted
+  local plane (`order=1`; ISCE3's is a weighted mean, `order=0`), and the screen then gets one more Gaussian of 3 km
+  (`smooth_m`), first order at the edges. Against an independent L/S cross-band ionosphere on NISAR's joint L+S passes
+  this came out about 11% closer than ISCE3's filter alone (`order=0, smooth_m=None`). A wider last Gaussian (about
+  6 km) suited the dawn passes, a narrower one (2-3 km) the dusk ones.
+- The output is a dataset on the cells: `screen` (radians at band A's carrier), the filter's `sigma` (ISCE3's; the last
+  Gaussian is not in it), the raw `dispersive`
   estimate, `mask`, `residual` and the cell coherences. Pixels beyond the outermost cell centres come out NaN in
   `interp_to_grid`, so make the cells cover the interferogram.
 - A region unwrapped on its own, such as a block cut off along a rupture, can be tied to the main region by the side

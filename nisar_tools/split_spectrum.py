@@ -33,9 +33,10 @@ Near a rupture the GUNW's screen therefore carries a fraction of the deformation
    coherence in either band) are masked and filled by the filter, from both sides;
 4. the filter is ISCE3's `IonosphereFilter.low_pass_filter` (guide, outliers, fill, inverse-
    variance-weighted truncated Gaussian), sized in metres instead of B-grid pixels; optionally
-   with each gap filled by the local plane that interpolates it (a ladder of widths), and with
-   its final Gaussian made first order: a weighted local plane, which does not lag the
-   ionosphere's gradient where the weights change, as they do across a rupture's damage zone;
+   with each gap filled by the local plane that interpolates it (a ladder of widths); by default
+   with its final Gaussian made first order (a weighted local plane, which does not lag the
+   ionosphere's gradient where the weights change, as they do across a rupture's damage zone)
+   and followed by one more, unweighted 3 km Gaussian of the screen;
 5. a block the unwrapper saw on its own (cut off by a rupture, an island) is tied to the main
    region by the side band itself (`block_cycles`): its main-band integer moves its raw
    estimate by 3.21 rad per cycle, and the ionosphere is continuous across the gap;
@@ -707,6 +708,17 @@ def _local_plane(Y, W, kx, ky):
     return screen, var
 
 
+def _smooth_plane(a, sigma, truncate=3.0):
+    """A Gaussian of `sigma` cells over the finite cells of `a`, first order (`_local_plane`, uniform weights): the
+    plain Gaussian mean wherever the finite cells are symmetric about a cell, and no lag of a gradient at an edge.
+    NaN stays NaN."""
+    ok = np.isfinite(a)
+    r = int(truncate * sigma + 0.5)
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    out, _ = _local_plane(np.where(ok, a, 0.0), ok.astype(float), k, k)
+    return np.where(ok, out, np.nan)
+
+
 # ---------------------------------------------------------------------------
 # The estimate
 # ---------------------------------------------------------------------------
@@ -729,7 +741,7 @@ def fault_distance(cells, trace_x, trace_y):
 def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude=None,
                           min_coherence=0.2, min_pixels_fraction=0.5, sigma_m=(2000.0, 2600.0),
                           unwrap_sigma=3.0, resolution_a=(6.2, 5.3), resolution_b=(50.0, 5.3), fill="guide",
-                          fill_m=None, fill_reach_m=None, fill_lever=(1.5, 3.0), order=0):
+                          fill_m=None, fill_reach_m=None, fill_lever=(1.5, 3.0), order=1, smooth_m=3000.0):
     """The dispersive (ionospheric) phase at `f_A`, filtered, on the cells.
 
     `cells_a`/`cells_b` are `gslc_cells` of the same cells for the main (A) and side
@@ -749,8 +761,14 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     `mask`, and `residual` (r, wrapped). `fill` is `ionosphere_filter`'s (`"plane"` for an
     unbiased fill at one-sided edges: a coast along a fault, an excluded fault zone, a swath edge), `fill_m` the
     plane's sigma (m, or a ladder of them, with `fill_lever`) and `fill_reach_m` how far from the data it may
-    extrapolate; `order` the final step's (1: a weighted local plane, which does not lag a gradient where the weights
-    change).
+    extrapolate; `order` the final step's (1, the default: a weighted local plane, which does not lag a gradient where
+    the weights change; 0: ISCE3's weighted mean). `smooth_m` is the sigma (m) of one more Gaussian of the screen,
+    unweighted and first order at the edges (`_smooth_plane`; None or 0: none). `order=0, smooth_m=None` is ISCE3's
+    filter alone. `sigma` is the filter step's and leaves the last Gaussian out.
+
+    The defaults are the filter that came closest to an independent L/S cross-band ionosphere on NISAR's joint L+S
+    passes (four pairs; the fine-scale error 11% below ISCE3's filter alone). The best last Gaussian was ~6 km on
+    the dawn passes and 2-3 km on the dusk ones; widening the filter's own `sigma_m` instead did worse.
     """
     f_a = float(cells_a.attrs["center_frequency"])
     f_b = float(cells_b.attrs["center_frequency"])
@@ -777,6 +795,9 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     sig = np.hypot(c_a * phase_sigma(ga, looks_a), c_b * phase_sigma(gb, looks_b))
     screen, sig_out = ionosphere_filter(d, sig, use, cell, sigma_m=sigma_m, fill=fill, fill_m=fill_m,
                                         fill_reach_m=fill_reach_m, fill_lever=fill_lever, order=order)
+    smooth_m = float(smooth_m or 0.0)
+    if smooth_m > 0:
+        screen = _smooth_plane(screen, smooth_m / cell)
     dims = ("y", "x")
     return xr.Dataset(
         {"screen": (dims, screen), "sigma": (dims, sig_out),
@@ -787,6 +808,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
         coords={"y": cells_a.y, "x": cells_a.x},
         attrs={"f_a": f_a, "f_b": f_b, "dispersive_factor": k, "cell": cell,
                "sigma_m": tuple(sigma_m), "min_coherence": min_coherence, "fill": fill, "order": int(order),
+               "smooth_m": smooth_m,
                "fill_m": (float(max(sigma_m)) if fill_m is None else float(fill_m) if np.ndim(fill_m) == 0
                           else tuple(float(f) for f in fill_m)),
                "fill_reach_m": float(3.0 * (max(sigma_m) if fill_m is None else np.max(fill_m)) if fill_reach_m is None
