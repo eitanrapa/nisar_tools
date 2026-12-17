@@ -252,8 +252,8 @@ class PulseTiming:
         lines = [head] + [f"  {s['count']} echoes tagged with the {s['kind']}" if s["code"] in (EARLY, LATE, RELABELLED)
                           else f"  {s['count']} echoes {s['kind']}" for s in self.segments()]
         if self.phase_source != "tags":
-            lines.append(f"  the table's phase, {self.table_phase}, from the "
-                         + ("transmit leakage in the echoes" if self.phase_source == "leakage" else "sub-swath limits"))
+            source = "transmit loopback in the echoes" if self.phase_source == "leakage" else "sub-swath limits"
+            lines.append(f"  the table's phase, {self.table_phase}, from the {source}")
         if self.phase_source == "leakage" and self.limits_phase is not None and self.limits_phase != self.table_phase:
             lines.append(f"  the sub-swath limits say phase {self.limits_phase}: they are not the radar's record")
         if self.tag_shift:
@@ -370,14 +370,14 @@ class LeakagePhase:
     def clear(self):
         """The phase stands out: above the echoes' mean (a ratio over 1) and at least 1.3 times any other phase's.
 
-        Echoes with no leakage in them (empty lines, or the wrong data) give every phase the same ratio, 0 or
+        Echoes with no loopback in them (empty lines, or the wrong data) give every phase the same ratio, 0 or
         about 1, and must not decide the pulse times.
         """
         return self.ratio > 1.0 and self.ratio >= 1.3 * self.runner_up
 
     def summary(self):
         """One line, for logs."""
-        return (f"{self.granule}: the transmit leakage in {self.pulses} echoes follows the PRI table at phase "
+        return (f"{self.granule}: the transmit loopback in {self.pulses} echoes follows the PRI table at phase "
                 f"{self.phase} (amplitude ratio {self.ratio:.2f}, next {self.runner_up:.2f}; offset {self.offset:+.0f} "
                 f"samples), counted from line {self.first_line}")
 
@@ -392,19 +392,21 @@ def _echo_amplitude(dataset, rows, lut=None):
     return np.abs(raw).astype(float)
 
 
-def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=38.52e-6, search=41.7e-6):
-    """Which phase of the commanded PRI table the radar flew, read from the transmit leakage in its echoes.
+def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=None, search=41.7e-6):
+    """Which phase of the commanded PRI table the radar flew, read from the transmit loopback in its echoes.
 
-    While an echo is received the radar transmits later pulses, and each
-    transmit leaks into the receive window, several times brighter than the
-    echo: pulse k + M's transmit lands `(t[k + M] - t[k] - 2 r0 / c) fs` samples
-    into pulse k's window, up to an offset fixed by the hardware. For each
-    phase (and offset), the mean amplitude in the predicted windows over the
-    mean of all samples picks the radar's phase: on the datatakes checked the
-    ratio is about 4 there and at most 2.4 elsewhere, at -250 samples. Unlike
-    `tx_gap_phase` it reads the echoes, `count` of them mid-datatake (about
-    40 MB), but the L0B's sub-swath limits can be bookkeeping: on one datatake
-    they follow the table 44 pulses off, with no leakage inside them.
+    While an echo is received the radar transmits later pulses, and couples
+    each back into its receivers for calibration: the transmitted
+    polarization's window holds it, several times brighter than the echo, while
+    the other polarization's is blanked. Pulse k + M's transmission lands
+    `(t[k + M] - t[k] - 2 r0 / c) fs` samples into pulse k's window, up to an
+    offset fixed by the hardware. For each phase (and offset), the mean
+    amplitude in the predicted windows over the mean of all samples picks the
+    radar's phase: on the datatakes checked the ratio is above 4 there, and at
+    least 1.7 times any other phase's. Unlike `tx_gap_phase` it reads the
+    echoes, `count` of them mid-datatake (about 40 MB), but the L0B's sub-swath
+    limits can be bookkeeping: on one datatake they follow the table 44 pulses
+    off, with no transmission inside them.
 
     Parameters
     ----------
@@ -413,10 +415,13 @@ def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=38.52e-6, s
     count : int
         Echoes read, from the middle of the datatake.
     tx : str, optional
-        The transmit group, such as `"txH"` (default: the band's first).
+        The transmit group, such as `"txH"` (default: the band's first). Its
+        own polarization is read, or its first receive channel if that is
+        missing.
     leak, search : float
-        How long a transmit leaks into the window, and how far either side
-        the hardware offset is searched (s).
+        How long a transmission lasts in the window (default: the chirp,
+        `chirpDuration`), and how far either side the hardware offset is
+        searched (s).
 
     Returns
     -------
@@ -434,9 +439,13 @@ def tx_leakage_phase(source, frequency="A", count=200, tx=None, leak=38.52e-6, s
         sel = slice(first, min(n, first + count))
         line0 = int(lines[0])
         k = np.asarray(lines[sel], np.int64) - line0
-        rx = tx[sorted(key for key in tx if key.startswith("rx"))[0]]
+        leak = float(tx["chirpDuration"][()]) if leak is None else leak
+        pol = tx.name.rsplit("/", 1)[-1][2:]
+        channels = sorted(key[2:] for key in tx if key.startswith("rx"))
+        own = pol if pol in channels else channels[0]
         # the echoes are named by the transmit and receive polarisations; the group holds other two-letter tables
-        data = rx[tx.name.rsplit("/", 1)[-1][2:] + rx.name.rsplit("/", 1)[-1][2:]]
+        rx = tx[f"rx{own}"]
+        data = rx[pol + own]
         a = _echo_amplitude(data, sel, rx["BFPQLUT"][()] if "BFPQLUT" in rx else None)
         r = tx["slantRange"]
         r0, dr = float(r[0]), float(r[1] - r[0])
@@ -486,7 +495,7 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
     tolerance : float
         Seconds within which a tag matches a table time.
     echoes : {"auto", True, False}
-        Read the table's phase from the transmit leakage in the echoes
+        Read the table's phase from the transmit loopback in the echoes
         (`tx_leakage_phase`, about 40 MB of them), the radar's own record:
         `"auto"` does for local files and not for URLs, which fall back on the
         sub-swath limits (`tx_gap_phase`), then on the tags.
@@ -536,7 +545,7 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
             try:
                 leak = tx_leakage_phase(f, frequency, tx=tx_name)
             except (KeyError, ValueError, IndexError):
-                leak = None                          # no echoes to read the leakage from
+                leak = None                          # no echoes to read the loopback from
     finally:
         if close:
             f.close()

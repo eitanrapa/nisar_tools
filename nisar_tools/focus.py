@@ -17,7 +17,7 @@ needed; ISCE3's CPU backprojection is used.
 
 ISCE3 focuses an L0B's pulse tags as stored. `focus_inputs` repairs them
 (`nisar_tools.l0b.pulse_timings`: slipped, squeezed, relabelled or corrupt
-tags, timed from the commanded pulse sequence and the transmit leakage in the
+tags, timed from the commanded pulse sequence and the transmit loopback in the
 echoes) and `run_focus` hands the repaired times to ISCE3's L0B reader at run
 time, so any ISCE3 does the repair. It also patches in the focusing fixes
 ISCE3's develop branch has made since v0.25.16 where the ISCE3 it runs lacks

@@ -16,6 +16,7 @@ import radar_synthetic as rs
 from nisar_tools import l0b, radar
 
 UNITS = radar.epoch_units(rs.EPOCH)
+CHIRP = 32.7e-6                                      # s, band A's: how long a looped-back transmission lasts
 
 
 def _true_times(n, t0, table, phase=37, drift=0.12e-6):
@@ -323,20 +324,21 @@ def test_tags_behind_and_off_their_transmit_gaps_are_re_timed(tmp_path, table):
     assert "4 pulses off" in pt.summary() and " 7.60" in pt.summary()     # 7.6 s plus the 4 PRIs
 
 
-def test_the_echoes_transmit_leakage_overrules_the_sub_swath_limits(tmp_path, table):
-    """Sub-swath limits that follow the table at one phase, and the echoes' leakage at another."""
+def test_the_echoes_transmit_loopback_overrules_the_sub_swath_limits(tmp_path, table):
+    """Sub-swath limits that follow the table at one phase, and the echoes' loopback at another."""
     true = _true_times(1200, 1000.0, table, phase=64, drift=0.0)
     path = _write_l0b(tmp_path / "leakage.h5", true, table, first_line=4334)
     r0, dr, n_samples = 888836.24, 3.1228381041437387, 20000
     fs, tau0 = 299792458.0 / (2 * dr), 2 * r0 / 299792458.0
+    width = round(CHIRP * fs)
     cum = np.concatenate([[0.0], np.cumsum(np.tile(table, 20))])
     rng = np.random.default_rng(5)
     echoes = (rng.normal(size=(true.size, n_samples)) + 1j * rng.normal(size=(true.size, n_samples))).astype(np.complex64)
     sub = np.full((5, true.size, 2), np.iinfo(np.uint32).max, np.uint32)
     for kk in range(true.size):
-        leak = np.round((cum[kk + 64 + np.arange(1, 20)] - cum[kk + 64] - tau0) * fs - 250).astype(int)
-        for s0 in leak[(leak > 0) & (leak < n_samples - 1849)]:
-            echoes[kk, s0:s0 + 1849] *= 7.0
+        leak = np.round((cum[kk + 64 + np.arange(1, 20)] - cum[kk + 64] - tau0) * fs + 14).astype(int)
+        for s0 in leak[(leak > 0) & (leak < n_samples - width)]:
+            echoes[kk, s0:s0 + width] *= 7.0
         g = np.round((cum[kk + 108 + np.arange(1, 20)] - cum[kk + 108] - tau0) * fs - 14.5)   # bookkeeping
         g = g[(g > 600) & (g < n_samples - 2000)]
         edges = [509] + [v for e in g for v in (e, e + 1849)] + [n_samples]
@@ -348,17 +350,19 @@ def test_the_echoes_transmit_leakage_overrules_the_sub_swath_limits(tmp_path, ta
         for i in range(5):
             tx[f"validSamplesSubSwath{i + 1}"] = sub[i]
         tx["slantRange"] = r0 + dr * np.arange(n_samples)
+        tx["chirpDuration"] = CHIRP
         tx["rxH/HH"] = echoes
     assert l0b.tx_gap_phase(path).phase == 108
     lp = l0b.tx_leakage_phase(path)
-    assert lp.phase == 64 and lp.clear and abs(lp.offset + 250) <= 40
+    assert lp.phase == 64 and lp.clear and abs(lp.offset - 14) <= 40
     pt = l0b.pulse_timing(path)
     assert pt.phase_source == "leakage" and pt.table_phase == 64 and np.max(np.abs(pt.corrected - true)) < 1e-9
 
 
-def _leakage_l0b(path, table, tx="txH", rx="rxH", leak_phase=64, gap_phase=108, empty=False):
-    """An L0B whose echoes leak at `leak_phase` (or are empty) and whose sub-swath limits follow `gap_phase`, with
-    the range-line tables a real receive group holds beside its echoes."""
+def _leakage_l0b(path, table, tx="txH", rx="rxH", leak_phase=64, gap_phase=108, empty=False, blanked=None):
+    """An L0B whose echoes hold later transmissions at `leak_phase` (or are empty) and whose sub-swath limits follow
+    `gap_phase`, with the range-line tables a real receive group holds beside its echoes. A second receive channel,
+    `blanked`, has holes where `rx` has the loopback."""
     true = _true_times(1200, 1000.0, table, phase=leak_phase, drift=0.0)
     with h5py.File(path, "w") as f:
         f["science/LSAR/identification/granuleId"] = np.bytes_("NISAR_L0_PR_RRSD_TEST")
@@ -370,14 +374,17 @@ def _leakage_l0b(path, table, tx="txH", rx="rxH", leak_phase=64, gap_phase=108, 
         g["calType"] = np.zeros(true.size, np.uint8)
     r0, dr, n_samples = 888836.24, 3.1228381041437387, 20000
     fs, tau0 = 299792458.0 / (2 * dr), 2 * r0 / 299792458.0
+    width = round(CHIRP * fs)
     cum = np.concatenate([[0.0], np.cumsum(np.tile(table, 20))])
     rng = np.random.default_rng(5)
     echoes = (rng.normal(size=(true.size, n_samples)) + 1j * rng.normal(size=(true.size, n_samples))).astype(np.complex64)
+    holes = echoes.copy()
     sub = np.full((5, true.size, 2), np.iinfo(np.uint32).max, np.uint32)
     for kk in range(true.size):
-        leak = np.round((cum[kk + leak_phase + np.arange(1, 20)] - cum[kk + leak_phase] - tau0) * fs - 250).astype(int)
-        for s0 in leak[(leak > 0) & (leak < n_samples - 1849)]:
-            echoes[kk, s0:s0 + 1849] *= 7.0
+        leak = np.round((cum[kk + leak_phase + np.arange(1, 20)] - cum[kk + leak_phase] - tau0) * fs + 14).astype(int)
+        for s0 in leak[(leak > 0) & (leak < n_samples - width)]:
+            echoes[kk, s0:s0 + width] *= 7.0
+            holes[kk, s0:s0 + width] *= 0.07
         gaps = np.round((cum[kk + gap_phase + np.arange(1, 20)] - cum[kk + gap_phase] - tau0) * fs - 14.5)
         gaps = gaps[(gaps > 600) & (gaps < n_samples - 2000)]
         edges = [509] + [v for e in gaps for v in (e, e + 1849)] + [n_samples]
@@ -389,15 +396,20 @@ def _leakage_l0b(path, table, tx="txH", rx="rxH", leak_phase=64, gap_phase=108, 
         for i in range(5):
             g[f"validSamplesSubSwath{i + 1}"] = sub[i]
         g["slantRange"] = r0 + dr * np.arange(n_samples)
+        g["chirpDuration"] = CHIRP
         g[f"{rx}/{tx[2:]}{rx[2:]}"] = np.zeros_like(echoes) if empty else echoes
+        if blanked:
+            g[f"{blanked}/{tx[2:]}{blanked[2:]}"] = holes
         for table_name in ("RD", "WD", "WL"):                # these sort before VH, VV and RH
             g[f"{rx}/{table_name}"] = np.full((true.size, 12), 1403230, np.uint32)
     return path, true
 
 
-@pytest.mark.parametrize("tx, rx", [("txH", "rxH"), ("txV", "rxH"), ("txV", "rxV"), ("txR", "rxH")])
-def test_the_leakage_is_read_from_the_transmits_own_echoes(tmp_path, table, tx, rx):
-    path, true = _leakage_l0b(tmp_path / "leak.h5", table, tx=tx, rx=rx)
+@pytest.mark.parametrize("tx, rx, blanked", [("txH", "rxH", None), ("txV", "rxH", None), ("txV", "rxV", None),
+                                             ("txR", "rxH", None), ("txH", "rxH", "rxV"), ("txV", "rxV", "rxH")])
+def test_the_loopback_is_read_from_the_transmits_own_echoes(tmp_path, table, tx, rx, blanked):
+    """Looped back into the transmitted polarization, blanked in the other, whichever is listed first."""
+    path, true = _leakage_l0b(tmp_path / "leak.h5", table, tx=tx, rx=rx, blanked=blanked)
     lp = l0b.tx_leakage_phase(path)
     assert lp.phase == 64 and lp.clear
     pt = l0b.pulse_timing(path)
@@ -405,7 +417,7 @@ def test_the_leakage_is_read_from_the_transmits_own_echoes(tmp_path, table, tx, 
 
 
 def test_empty_echoes_leave_the_phase_to_the_sub_swath_limits(tmp_path, table):
-    """No leakage to read is no evidence: the limits, which follow the table, decide."""
+    """No loopback to read is no evidence: the limits, which follow the table, decide."""
     path, true = _leakage_l0b(tmp_path / "empty.h5", table, leak_phase=64, gap_phase=64, empty=True)
     assert not l0b.tx_leakage_phase(path).clear
     pt = l0b.pulse_timing(path)
