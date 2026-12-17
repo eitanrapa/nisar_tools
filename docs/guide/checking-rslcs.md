@@ -48,8 +48,15 @@ files), and checks the tags against it, which finds two more defects:
 - **relabelled tags**: tags that follow the sequence exactly, but a few pulses off the transmits, so every echo carries
   another pulse's time. The error varies from pulse to pulse with the dither, so the RSLC is defocused and only a
   refocus repairs it (`"refocus"`);
-- **unanchored tags**: no run of tags follows the sequence at all. The echoes are then timed from the transmit gaps,
-  anchored on the first tag, whose own error remains as a constant along-track shift to measure against another date.
+- **tags that follow nothing**: the tags fall ever further behind, and hardly one is right. Most are still the time of
+  some earlier pulse, so the sequence is placed where they fall on its pulses, and every echo takes its time from it.
+  On datatakes delivered again with corrected tags, this gives the corrected times to a nanosecond.
+
+The tags place the sequence up to whole cycles of its table, about 600 m along track each, and the earliest that leaves
+no tag ahead of its own pulse is taken. `PulseTiming.anchored` is False when no second of tags confirms the result,
+because they are not times of pulses, or because the phase is the sub-swath limits' alone and none follow it. Read the
+echoes then (`pulse_timing(l0b, echoes=True)`, about 40 MB of a remote file), and check the image's position along track
+against another date.
 
 ## Datatake starts
 

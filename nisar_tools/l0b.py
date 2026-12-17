@@ -14,10 +14,12 @@ straight into the RSLC:
   derived from the whole datatake is then wrong, and every frame focused from it
   is defocused and misplaced, even where its own tags are right.
 
-`pulse_timing` fits the dither table to the tags and classifies every echo;
-`timing_report` places what it finds in an RSLC's zero-Doppler time, and gives
-the one-pulse azimuth shift that `geocode_rslc(azimuth_shift=)` corrects a slip
-with.
+`pulse_timing` fits the dither table to the tags and classifies every echo. Not
+one tag has to be right: the echoes say which interval of the table each pulse
+used (`tx_leakage_phase`), and a wrong tag is still the time of a real pulse, so
+the tags together say when. `timing_report` places what it finds in an RSLC's
+zero-Doppler time, and gives the one-pulse azimuth shift that
+`geocode_rslc(azimuth_shift=)` corrects a slip with.
 
 ISCE3 v0.25.16 also leaves the first data-window segment of every datatake out
 of the RSLC's valid samples, though it focuses its echoes: `masked_segments`
@@ -35,9 +37,9 @@ from . import radar
 RRSD = "science/LSAR/RRSD"
 #: A tag this close (s) to its fitted table time counts as consistent.
 TOLERANCE = 10e-6
-#: Only tags this close (s) to the first fit refine it: a consistent tag can still be microseconds off (the echo
-#: before a slip, on delivered L0Bs), where tags that are right follow the table to about a nanosecond.
-REFIT_TOLERANCE = 1e-6
+#: Only tags this close (s) to the first fit, then to the second, refine it: a consistent tag can still be microseconds
+#: off (the echo before a slip, on delivered L0Bs), where a pulse's true time follows the table to about a nanosecond.
+REFIT_TOLERANCES = 1e-6, 1e-7
 
 CONSISTENT, EARLY, LATE, INCONSISTENT, RELABELLED = 0, -1, 1, 2, 3
 KIND_NAMES = {CONSISTENT: "consistent", EARLY: "previous pulse's time",
@@ -71,30 +73,105 @@ def _table_times(k, table, phase):
 
 
 class UnanchoredTags(ValueError):
-    """No run of an L0B's tags follows its commanded pulse sequence long enough to anchor the sequence.
+    """Nothing gives the phase of an L0B's commanded pulse sequence: no run of its tags follows it long enough.
 
-    The relative times are still the table's, if the radar flew it
-    (`tx_gap_phase` checks that from the transmit gaps), but the constant
-    offset (where the image lies along track) cannot come from the tags; it has
-    to come from elsewhere, such as a registration to another date.
+    Tags alone cannot time such an L0B. With the phase from its echoes (`tx_leakage_phase`) or its sub-swath limits
+    (`tx_gap_phase`) they can, even when every one of them is wrong.
     """
 
 
-def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min_anchor=1.0, gap_phase=None):
+def _clock_rate(utc, clock):
+    """How fast UTC runs against the radar's clock, less one, from the two times every tag carries.
+
+    A wrong tag is wrong in both, so any two tags give the rate. The clock counts a whole number of MHz; a rate no
+    oscillator has (over 10 ppm) means the two do not belong together, and 0 is returned.
+    """
+    half = utc.size // 2
+    ticks = (clock[half:] - clock[:clock.size - half]).astype(np.float64)
+    seconds = utc[half:] - utc[:utc.size - half]
+    use = (ticks > 0) & np.isfinite(seconds)
+    tick = float(np.median(seconds[use] / ticks[use])) if use.any() else 0.0
+    if tick <= 0:
+        return 0.0
+    rate = tick * 1e6 * round(1e-6 / tick) - 1.0
+    return rate if abs(rate) < 1e-5 else 0.0
+
+
+def _cycle_starts(table, phase):
+    """The pulses' times within one cycle of the table from its `phase`, and the next cycle's first."""
+    return np.concatenate([[0.0], np.cumsum(np.roll(table, -phase))])
+
+
+def _on_pulses(t, k, table, phase, limit):
+    """Which tags are times of the table's pulses: `(on, lag, pulse)`.
+
+    `t` counts from pulse 0, where the cycled table is at `phase`; echo `k` carries the time, `pulse`, of pulse
+    `k - lag`. `on` marks the tags within `limit` of their pulse that have a neighbour with the same lag, which a
+    time falling on a pulse by chance does not.
+    """
+    starts = _cycle_starts(table, phase)
+    turn, rest = np.floor(t / starts[-1]), np.mod(t, starts[-1])
+    i = np.searchsorted(0.5 * (starts[1:] + starts[:-1]), rest)
+    lag, pulse = k - (turn * table.size + i), turn * starts[-1] + starts[i]
+    near = np.abs(t - pulse) < limit
+    pair = near[1:] & near[:-1] & (lag[1:] == lag[:-1])
+    return np.r_[pair, False] | np.r_[False, pair], lag, pulse
+
+
+def _pulse_grid_origin(utc, k, table, phase, least, limit=1e-6):
+    """The time of pulse 0 that puts the tags on the table's pulse times: `(origin, tags on a pulse)`, or None.
+
+    A wrong tag is still the time of a real pulse, so at the right origin the tags fall on pulses, whichever pulse
+    each carries, and at any other hardly any do. The tags are folded on the table's cycle and counted on its pulses
+    at every origin within one; the best must hold `least` tags, and twice as many as any other.
+
+    Whole cycles are left (about 90 ms each, 600 m along track, for a table of 173 intervals). A tag can carry the
+    time of an earlier pulse, not of one still to come, so the earliest origin is taken at which none runs more than
+    two pulses ahead of its own (a slip the other way).
+    """
+    first = utc[np.isfinite(utc)][0]
+    t = utc - first
+    cycle = float(table.sum())
+    bins = int(cycle / limit)
+
+    def place(x):
+        return (np.mod(x, cycle) / cycle * bins).astype(np.int64) % bins
+
+    tags = np.bincount(place(t[np.isfinite(t)]), minlength=bins)
+    tags = tags + np.roll(tags, 1) + np.roll(tags, -1)                  # within about `limit` of each bin
+    count = np.zeros(bins, np.int64)
+    for start in place(_cycle_starts(table, phase)[:-1]):
+        count += np.roll(tags, -start)
+    best = int(np.argmax(count))
+    apart = np.abs((np.arange(bins) - best + bins // 2) % bins - bins // 2) * limit
+    if count[best] < max(least, 2 * count[apart > 5 * limit].max()):
+        return None
+    origin = (best + 0.5) / bins * cycle
+    on, lag, pulse = _on_pulses(t - origin, k, table, phase, 3 * limit)
+    if not on.any():
+        return None
+    origin += float(np.median((t - origin - pulse)[on]) + np.ceil((-2 - lag[on].min()) / table.size) * cycle)
+    return first + origin, int(count[best])
+
+
+def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min_anchor=1.0, gap_phase=None,
+               rate=0.0):
     """The commanded table's times that the tags fit: `(model, phase, drift, anchored)`.
 
     Every defect seen in delivered L0Bs puts tags behind their pulses (slips
-    carry an earlier pulse's time; squeezed spans, relabelled and random tags
-    fall behind and stay behind); none runs ahead. The candidate models are a
-    phase (`gap_phase`, from the transmit gaps; else the tags' most common
-    phase and two pulses either side) and a stretch of tags at least
-    `min_anchor` seconds long on one level, which slipped runs of a dithered
-    table never are. With `anchor="latest"` the latest model is taken, with
-    `"majority"` the longest stretch's. Without any such stretch (`anchored`
-    False) the constant comes from the latest pair of neighbouring tags, so a
-    lone stray tag cannot set it. The clock drift is fitted on the agreeing
-    tags when they span `min_anchor` seconds, then refitted on those within
-    `REFIT_TOLERANCE` of that fit.
+    carry an earlier pulse's time, in squeezed spans one ever further back);
+    none runs ahead. The candidate models are a phase (`gap_phase`, from the
+    radar's transmissions; else the tags' most common phase and two pulses
+    either side) and a stretch of tags at least `min_anchor` seconds long on
+    one level, which slipped runs of a dithered table never are. Where the
+    phase is the radar's, the origin that puts the tags on pulse times
+    (`_pulse_grid_origin`) is one more, and needs no right tag. With
+    `anchor="latest"` the latest model is taken, with `"majority"` the one most
+    tags support. Without any (`anchored` False) the constant comes from the
+    latest pair of neighbouring tags, so a lone stray tag cannot set it. The
+    origin and the clock drift, `rate` to begin with, are then fitted on the
+    tags that are pulse times, when there are `min_anchor` seconds of them, and
+    refitted on those ever closer to the fit (`REFIT_TOLERANCES`).
     """
     if anchor not in ("latest", "majority"):
         raise ValueError(f"anchor must be 'latest' or 'majority', not {anchor!r}")
@@ -102,6 +179,8 @@ def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min
         raise UnanchoredTags(f"{int(np.isfinite(utc).sum())} finite tag(s): no step to check against the "
                              "commanded pulse sequence")
     k = (line_index - line_index[0]).astype(np.int64)
+    table = table * (1.0 + rate)                                        # the radar's seconds to UTC's
+    need = min_anchor / table.mean()
     if gap_phase is not None:
         phases = [int(gap_phase) % table.size]
     else:
@@ -109,7 +188,6 @@ def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min
         errors = [np.nanmedian(np.abs(steps - np.diff(_table_times(k, table, p)))) for p in range(table.size)]
         phase = int(np.argmin(errors))
         # the tags must follow the table (at this phase or a slip or two away) for min_anchor seconds, or mostly
-        need = min_anchor * table.size / table.sum()
         agree = [np.abs(steps - np.diff(_table_times(k, table, (phase + j) % table.size))) < tolerance
                  for j in (-2, -1, 0, 1, 2)]
         longest = max(_longest_run(a) for a in agree)
@@ -121,7 +199,7 @@ def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min
                 f"phase); the tags span {utc[-1] - utc[0]:.2f} s where the sequence takes "
                 f"{_table_times(k, table, phase)[-1]:.2f} s")
         phases = [(phase + j) % table.size for j in (0, 1, -1, 2, -2)]
-    stretches = []                           # (level, length, phase): the model's time of the first echo is `level`
+    candidates = []                          # (level, seconds, phase): the model's time of the first echo is `level`
     for phase in phases:
         seq = _table_times(k, table, phase)
         lag = utc - seq
@@ -129,24 +207,25 @@ def _fit_table(utc, line_index, table, tolerance=TOLERANCE, anchor="latest", min
         edges = np.flatnonzero(np.diff(np.r_[0, flat.astype(np.int8), 0]))
         for a, b in zip(edges[::2], edges[1::2]):
             if seq[b] - seq[a] >= min_anchor:
-                stretches.append((float(np.median(lag[a:b + 1])), float(seq[b] - seq[a]), phase))
-    if stretches:
-        level, _, phase = max(stretches, key=(lambda x: x[0]) if anchor == "latest" else (lambda x: x[1]))
+                candidates.append((float(np.median(lag[a:b + 1])), float(seq[b] - seq[a]), phase))
+    if gap_phase is not None:
+        grid = _pulse_grid_origin(utc, k, table, phases[0], need)
+        if grid is not None:
+            candidates.append((grid[0], float(grid[1] * table.mean()), phases[0]))
+    if candidates:
+        level, _, phase = max(candidates, key=(lambda x: x[0]) if anchor == "latest" else (lambda x: x[1]))
     else:
         phase = phases[0]
         lag = utc - _table_times(k, table, phase)
         level = float(np.nanmax(np.fmin(lag[:-1], lag[1:])))
-    seq = _table_times(k, table, phase)
-    model, drift = seq + level, 0.0
-    for limit in (tolerance, min(tolerance, REFIT_TOLERANCE)):
-        near = np.abs(utc - model) < limit
-        if near.sum() < 2 or np.ptp(seq[near]) < min_anchor:
+    shift, drift = 0.0, 0.0
+    for limit in np.minimum(tolerance, (tolerance, *REFIT_TOLERANCES)):
+        on, _, pulse = _on_pulses((utc - level - shift) / (1.0 + drift), k, table, phase, limit)
+        if on.sum() < need:
             break
-        x = seq - seq[near][0]
-        design = np.column_stack([np.ones(int(near.sum())), x[near]])
-        (offset, drift), *_ = np.linalg.lstsq(design, (utc - seq)[near], rcond=None)
-        model, drift = seq + offset + drift * x, float(drift)
-    return model, phase, drift, bool(stretches)
+        drift, shift = (float(x) for x in np.polyfit(pulse[on], (utc - level - pulse)[on], 1))
+    model = level + shift + _table_times(k, table, phase) * (1.0 + drift)
+    return model, phase, (1.0 + rate) * (1.0 + drift) - 1.0, bool(candidates)
 
 
 def _longest_run(mask):
@@ -165,8 +244,9 @@ class PulseTiming:
     with the previous pulse's time), `LATE` (the next pulse's) or
     `INCONSISTENT` per echo, or `RELABELLED` where the tags follow the table
     `tag_shift` pulses off the transmit gaps (`tx_gap_phase`), whose phase the
-    model then takes. `anchored` is False when no second of tags agrees with
-    the model: it then rests on the latest pair of tags.
+    model then takes. `anchored` is False when no second of tags confirms the
+    model: too few are times of its pulses (it then rests on the latest pair),
+    or its phase is the sub-swath limits' and none follow it.
     """
 
     granule: str
@@ -262,8 +342,9 @@ class PulseTiming:
         if behind > 1e-3:
             lines.append(f"  the tags fall up to {behind:.3f} s behind the sequence")
         if not self.anchored:
-            lines.append("  no second of tags agrees with the sequence: it is anchored on the latest tags, so check "
-                         "the image's along-track position against another date")
+            echoes = "" if self.phase_source == "leakage" else "read the echoes (`echoes=True`), and "
+            lines.append(f"  no second of tags agrees with the sequence: {echoes}check the image's along-track "
+                         "position against another date")
         return "\n".join(lines + ([] if not self.ok else ["  every echo matches the table"]))
 
 
@@ -505,7 +586,11 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
         `min_anchor` seconds. Every slip measured on corner reflectors so far
         put the image early (tags carrying the previous pulse's time), and on
         one of them the slipped part was the larger, so the latest run is the
-        right one. `"majority"`: the most common.
+        right one. `"majority"`: the most common. Where the echoes or the
+        sub-swath limits give the table's phase, no run is needed: the tags
+        that are times of some pulse, right or wrong, place the sequence, up to
+        whole cycles of the table (about 90 ms), of which the earliest that
+        leaves no tag ahead of its own pulse is taken.
 
     Returns
     -------
@@ -517,8 +602,8 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
     Raises
     ------
     UnanchoredTags
-        If no run of the tags follows the table for `min_anchor` seconds and the
-        L0B has no sub-swaths to time the echoes from instead.
+        If no run of the tags follows the table for `min_anchor` seconds and
+        neither the echoes nor the sub-swath limits give its phase.
     """
     f, close, name = _open(source)
     try:
@@ -532,6 +617,7 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
         epoch = radar.parse_epoch(times.attrs["units"])
         utc = times[()].astype(np.float64)
         line_index = tx["rangeLineIndex"][()].astype(np.int64)
+        rate = _clock_rate(utc, tx["radarTime"][()].astype(np.int64)) if "radarTime" in tx else 0.0
         if "PRISequence" in tx:
             table = tx["PRISequence"][()].astype(np.float64)
         else:
@@ -558,7 +644,7 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
     else:
         phase_source, gaps = "tags", None
     model, phase, drift, anchored = _fit_table(utc, line_index, table, tolerance, anchor, min_anchor,
-                                               gap_phase=None if gaps is None else gaps.phase)
+                                               gap_phase=None if gaps is None else gaps.phase, rate=rate)
     k = line_index - line_index[0]
     d = utc - model
     # the intervals before and after each echo's pulse, from the table: the first echo can be early and the last
@@ -569,6 +655,8 @@ def pulse_timing(source, frequency="A", tolerance=TOLERANCE, anchor="latest", mi
     kind[np.abs(d + pri_before) < tolerance] = EARLY          # tagged with the previous pulse's time
     kind[np.abs(d - pri_after) < tolerance] = LATE            # the next pulse's
     kind[np.abs(d) < tolerance] = CONSISTENT
+    if phase_source == "sub-swaths" and _longest_run(kind == CONSISTENT) * table.mean() < min_anchor:
+        anchored = False                             # the limits can follow a phase the radar did not fly
     tag_shift = 0
     if gaps is not None and utc.size > 2:
         # tags that follow the table at another phase than their transmits: relabelled

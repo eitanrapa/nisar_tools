@@ -2,8 +2,9 @@
 their place in an RSLC's zero-Doppler time.
 
 Synthetic L0Bs carry a random 173-interval dither table, a clock drift and the
-two defects found in delivered NISAR L0Bs: runs of echoes tagged with the
-previous (or next) pulse's transmit time, and a squeezed span of tags.
+defects found in delivered NISAR L0Bs: runs of echoes tagged with the previous
+(or next) pulse's transmit time, a squeezed span of tags, and tags that fall
+further behind all along the file.
 """
 
 import os
@@ -291,7 +292,7 @@ def test_transmit_gaps_give_the_table_phase_the_tags_lost(tmp_path, table):
     pt = l0b.pulse_timing(path)                      # no run of tags anchors: the gaps' sequence instead
     off = pt.model - true                            # on the latest pair of tags: one constant, within a PRI
     assert not pt.anchored and pt.table_phase == 108 and np.ptp(off) < 1e-9 and abs(off[0]) < table.max()
-    assert "anchored on the latest tags" in pt.summary()
+    assert "read the echoes" in pt.summary() and "against another date" in pt.summary()
 
 
 def test_tags_behind_and_off_their_transmit_gaps_are_re_timed(tmp_path, table):
@@ -502,3 +503,71 @@ def test_a_nan_tag_is_one_inconsistent_echo_and_one_echo_is_unanchored(tmp_path,
     assert np.max(np.abs(pt.corrected - true)) < 1e-9
     with pytest.raises(l0b.UnanchoredTags, match="1 finite tag"):
         l0b.pulse_timing(_write_l0b(tmp_path / "one.h5", true[:1], table))
+
+
+def _climbing_l0b(path, table, n=40000, phase=64, limits=108, rate=0.12e-6):
+    """An L0B whose tags fall behind all along it: after the first few, each is the time of an ever earlier pulse or,
+    for nearly half, falls between two, and one early pair runs ahead of its own pulses. The loopback follows the
+    table at `phase`, the sub-swath limits at `limits`."""
+    rng = np.random.default_rng(7)
+    true = _true_times(n, 1000.0, table, phase=phase, drift=rate)
+    pulse = np.arange(n) - np.cumsum(np.r_[np.zeros(8, int), rng.random(n - 8) < 0.4])
+    tags = true[pulse]
+    between = np.flatnonzero(rng.random(n) < 0.45)
+    between = between[between >= 12]
+    tags[between] -= rng.random(between.size) * (tags[between] - true[np.maximum(pulse[between] - 1, 0)])
+    tags[10:12] = true[10:12] + 0.2e-3
+    _gap_limits(_write_l0b(path, tags, table, first_line=4334), n, table, limits)
+    r0, dr, n_samples, width = 888836.24, 3.1228381041437387, 20000, 1570
+    fs, tau0 = 299792458.0 / (2 * dr), 2 * r0 / 299792458.0
+    cum = np.concatenate([[0.0], np.cumsum(np.tile(table, n // table.size + 3))])
+    lines = np.arange(n // 2 - 100, n // 2 + 100)                        # those `tx_leakage_phase` reads
+    echoes = (rng.normal(size=(200, n_samples)) + 1j * rng.normal(size=(200, n_samples))).astype(np.complex64)
+    for row, kk in enumerate(lines):
+        later = np.round((cum[kk + phase + np.arange(1, 20)] - cum[kk + phase] - tau0) * fs + 14).astype(int)
+        for s0 in later[(later > 0) & (later < n_samples - width)]:
+            echoes[row, s0:s0 + width] *= 7.0
+    with h5py.File(path, "r+") as f:
+        tx = f["science/LSAR/RRSD/swaths/frequencyA/txH"]
+        tx["radarTime"] = np.round((tags - 1000.0) / (1 + rate) * 1e7 + 1.4e16).astype(np.uint64)     # 10 MHz
+        tx["chirpDuration"] = CHIRP
+        data = tx.create_dataset("rxH/HH", (n, n_samples), np.complex64, chunks=(1, n_samples))
+        data[lines[0]:lines[-1] + 1] = echoes
+    return path, true, tags
+
+
+def test_wrong_tags_place_the_sequence_together(tmp_path, table):
+    """Hardly a tag is right, no second of them follows the table and a pair runs ahead, but the others are times of
+    real pulses: with the phase from the loopback they give every echo its time."""
+    path, true, tags = _climbing_l0b(tmp_path / "climbing.h5", table)
+    assert np.mean(np.abs(tags - true) < 1e-6) < 1e-3
+    pt = l0b.pulse_timing(path)
+    assert pt.phase_source == "leakage" and pt.table_phase == 64 and pt.limits_phase == 108 and pt.anchored
+    assert np.max(np.abs(pt.model - true)) < 1e-9
+    assert abs(pt.drift - 0.12e-6) < 1e-10                             # from the radar's clock, wrong tags included
+
+
+def test_a_phase_only_the_sub_swath_limits_give_is_not_trusted_alone(tmp_path, table):
+    """The limits can follow a phase the radar did not fly: with no second of tags on it, say so."""
+    path, _, _ = _climbing_l0b(tmp_path / "climbing.h5", table)
+    pt = l0b.pulse_timing(path, echoes=False)
+    assert pt.phase_source == "sub-swaths" and pt.table_phase == 108 and not pt.anchored
+    assert "read the echoes" in pt.summary()
+
+
+def test_tags_whole_cycles_behind_do_not_set_the_origin(tmp_path, table):
+    """Half a second of right tags, then tags two whole cycles of the table behind, which follow it just as well."""
+    true = _true_times(20000, 1000.0, table)
+    tags = true.copy()
+    tags[900:] = true[900 - 2 * table.size:-2 * table.size]
+    pt = l0b.pulse_timing(_gap_limits(_write_l0b(tmp_path / "cycles.h5", tags, table), true.size, table, 37))
+    assert np.max(np.abs(pt.model - true)) < 1e-9
+
+
+def test_a_stray_tag_every_half_second_leaves_the_fit_alone(tmp_path, table):
+    """No run of good tags lasts a second, but nearly all are good."""
+    true = _true_times(20000, 1000.0, table)
+    tags = true.copy()
+    tags[::900] -= 0.3e-3
+    pt = l0b.pulse_timing(_write_l0b(tmp_path / "strays.h5", tags, table))
+    assert np.max(np.abs(pt.model - true)) < 1e-9 and np.sum(pt.kind != l0b.CONSISTENT) == 23
