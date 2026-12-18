@@ -399,8 +399,9 @@ def pixel_radar_indices(x, y, epsg, dem, grid, orbit, doppler, valid, correction
     flatten_range, mask)`, lon/lat in radians. `flatten_range` is the geometric
     range in every case, and the subswath `mask` is that of the position
     *before* the shifts -- a shift of a line or two does not change it except
-    at a subswath edge -- except that a `TimingReport` given as `azimuth_shift`
-    sets it to 0 where a timing defect's transition mixes good and bad echoes.
+    at a subswath edge -- except that it is 0 where a `TimingReport` given as
+    `azimuth_shift` or a `RangeReport` given as `range_shift` says the image
+    mixes echoes placed in two ways (their `transition`).
     `chip_rows` and `clamp_corrections` are `radar_indices`'s fixes of ISCE3's
     mask and correction-domain tests.
     """
@@ -419,8 +420,9 @@ def pixel_radar_indices(x, y, epsg, dem, grid, orbit, doppler, valid, correction
             az = az + np.asarray(shift(t), float) * grid.prf
         if range_shift is not None:
             rg = rg + np.asarray(range_shift(t, r), float) / grid.range_pixel_spacing
-        if transition is not None:
-            mask = np.where(transition(t) & (mask != 255), np.uint8(0), mask)
+        for mixed in (transition, getattr(range_shift, "transition", None)):
+            if mixed is not None:
+                mask = np.where(mixed(t) & (mask != 255), np.uint8(0), mask)
     if registration is not None:
         d_lines, d_samples = registration(x, y)
         az = az + d_lines
@@ -516,16 +518,17 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
     range_shift : dict, optional
         `{frequency: f(t, r)}`, metres to add to that band's slant range at
         zero-Doppler time `t` and range `r`: corrects the band's own range
-        error. The flattening range is not changed. For band B pass
-        `nisar_tools.qa.band_offset(rslc)` or its `shift`: B's offset against
-        A (whole periods of the 48 MHz clock, constant per data window, plus
-        B's calibration), which otherwise leaks deformation into
-        split-spectrum screens. Measured on the RSLC, it also holds B's
-        dispersive delay against A, which a `tec_file` removes on its own
-        (each band's at its own frequency): that part is then taken out of the
-        offset wherever the TEC correction applies, or B would lose it twice
-        and land 0.0217 m per slant TECU off A. Any other callable is applied
-        as given.
+        error. The flattening range is not changed. Band B's, whole periods of
+        the 48 MHz clock by L0B plus its calibration, otherwise leaks
+        deformation into split-spectrum screens: pass
+        `nisar_tools.l0b.range_report(rslc)`, which reads it from the L0Bs'
+        receive windows and masks the image where an aperture mixes two L0Bs
+        placed differently. `nisar_tools.qa.band_offset(rslc)` or its `shift`
+        measures it on the RSLC instead, where it also holds B's dispersive
+        delay against A, which a `tec_file` removes on its own (each band's at
+        its own frequency): that part is then taken out of the offset wherever
+        the TEC correction applies, or B would lose it twice and land 0.0217 m
+        per slant TECU off A. Any other callable is applied as given.
     azimuth_shift : callable or `nisar_tools.l0b.TimingReport`, optional
         `f(t)`, seconds to add to zero-Doppler time `t` in every band: corrects
         pulses tagged with the wrong transmit time. A `TimingReport` shifts by

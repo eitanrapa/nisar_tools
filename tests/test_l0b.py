@@ -132,6 +132,109 @@ def test_masked_segments_are_those_whose_first_pulse_has_no_echo(tmp_path, table
 
 
 # -- the report on an RSLC -------------------------------------------------------------
+# -- where the L0B processor starts each band's slant-range axis ------------------------------------
+C = radar.SPEED_OF_LIGHT
+MODE_40, MODE_20 = (7848, 1056), (4944, 1056)        # the chirps of bands A and B (clocks of 240 MHz)
+#: Receive windows of delivered L0Bs and the error their calibration loopback measured, band B's and (20 MHz) A's, in
+#: periods of the 48 MHz clock. D141's two dates differ only in their last window, which opened 5 clocks later.
+WINDOWS = [
+    (MODE_40, [1407685], 7, 0),                                                    # 005A 2026-01-09, 238S
+    (MODE_40, [1404035, 1404070, 1403430, 1403475], 6, 0),                         # 141D 2026-09-27
+    (MODE_40, [1404035, 1404070, 1403430, 1403480], 5, 0),                         # 141D 2026-10-21 (P05036)
+    (MODE_40, [1404490, 1404425, 1404370, 1403645, 1403605], 3, 0),                # 004A 2026-09-30
+    (MODE_40, [1406745, 1406915, 1407090, 1407270, 1407450], 2, 0),                # 004A 2026-09-30, 238S
+    (MODE_40, [1407290, 1407095, 1406900, 1406710, 1406520], 1, 0),                # 085D 2025-12-10
+    (MODE_40, [1407955, 1407755, 1407555, 1407360], 0, 0),                         # 104D 2026-08-20
+    (MODE_20, [1404935], 7, 1),                                                    # 004A 2026-09-30, 148S
+    (MODE_20, [1404155, 1404180, 1404210, 1404245, 1404290], 2, 0),                # 112A 2026-10-19, 148S
+]
+
+
+def _write_range_l0b(path, mode, openings, move=0.0, start=1000.0, lines_each=50):
+    """An L0B's band A and B range axes and receive windows as the processor writes them: both bands start at the
+    earliest opening (plus its fixed delays), their windows alike. `move` (clocks) moves band B's axis."""
+    with h5py.File(path, "w") as f:
+        f["science/LSAR/identification/granuleId"] = np.bytes_(path.stem)
+        rd = np.repeat(np.asarray(openings) - 4725, lines_each).astype(np.uint32)
+        n = rd.size
+        step_a = {MODE_40: 5, MODE_20: 10}[mode]
+        for band, step, chirp in (("A", step_a, mode[0]), ("B", 40, mode[1])):
+            tx = f.create_group(f"science/LSAR/RRSD/swaths/frequency{band}/txH")
+            phase = l0b.AXIS_PHASE[mode].get(band, 2.5) + (move if band == "B" else 0.0)
+            clocks = min(openings) + phase + 40 * 233
+            tx["slantRange"] = (clocks + step * np.arange(1000)) / l0b.CLOCK_HZ * C / 2
+            tx["slantRangeSpacing"] = step / l0b.CLOCK_HZ * C / 2
+            tx["chirpDuration"] = chirp / l0b.CLOCK_HZ
+            tx["UTCtime"] = start + np.arange(n) / 1900.0
+            tx["UTCtime"].attrs["units"] = np.bytes_(UNITS)
+            channels = np.arange(12) * 800                           # the later channels' windows open later
+            tx["rxH/RD"] = np.tile(rd[:, None], (1, 12))
+            tx["rxH/WD"] = np.tile(4725 + channels, (n, 1)).astype(np.uint32)
+    return path
+
+
+@pytest.mark.parametrize("mode, openings, k_b, k_a", WINDOWS)
+def test_range_offset_reads_the_receive_windows(tmp_path, mode, openings, k_b, k_a):
+    path = _write_range_l0b(tmp_path / "l0b.h5", mode, openings)
+    b, a = l0b.range_offset(path), l0b.range_offset(path, "A")
+    assert (b.k, a.k) == (k_b, k_a) and not b.corrected and not a.corrected
+    assert b.offset == pytest.approx(k_b * C / (2 * 48e6)) and b.sample == 40
+    assert b.openings.size == len(set(openings)) and f"k = {k_b}" in b.summary()
+
+
+def test_an_axis_at_the_samples_is_recognised(tmp_path):
+    # a processor that starts band B's axis where its samples start: 30 clocks earlier here (k = 6)
+    path = _write_range_l0b(tmp_path / "l0b.h5", MODE_40, WINDOWS[1][1], move=-30.0)
+    b = l0b.range_offset(path)
+    assert b.corrected and b.clocks == 0 and b.offset == 0.0 and "already" in b.summary()
+
+
+def test_an_axis_in_neither_place_or_mode_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="neither"):
+        l0b.range_offset(_write_range_l0b(tmp_path / "a.h5", MODE_40, WINDOWS[1][1], move=-12.0))
+    path = _write_range_l0b(tmp_path / "b.h5", MODE_40, [1404935])
+    with h5py.File(path, "r+") as f:                                 # 20 and 5 us, as in the fixed-PRF mode 141
+        for band, clocks in (("A", 4800), ("B", 1200)):
+            f[f"science/LSAR/RRSD/swaths/frequency{band}/txH/chirpDuration"][...] = clocks / l0b.CLOCK_HZ
+    with pytest.raises(ValueError, match="not been checked in this radar mode \\(chirps of 20.0 and 5.0 us"):
+        l0b.range_offset(path)
+    with pytest.raises(ValueError, match="no band B"):
+        l0b.range_offset(_write_l0b(tmp_path / "c.h5", np.arange(10.0), np.full(1, 5e-4)))
+
+
+def test_range_report_places_each_l0bs_offset_in_the_rslc(tmp_path):
+    orbit = rs.orbit()
+    grid = rs.radar_grid(length=20 * 1520, width=400, sensing_start=rs.T0 + 60.0)
+    rslc = _write_rslc(tmp_path / "rslc.h5", grid, orbit, 1909.6, "NISAR_L0_PR_RRSD_TEST")
+    # band A in the 20 MHz mode: 3.1 m too far in an L0B with one window, right in the next one
+    first = _write_range_l0b(tmp_path / "first.h5", MODE_20, [1404935], start=rs.T0 + 40.0, lines_each=1900 * 30)
+    later = _write_range_l0b(tmp_path / "later.h5", MODE_20, [1404935, 1404940], start=rs.T0 + 70.1,
+                             lines_each=1900 * 15)
+    rep = l0b.range_report(rslc, "A", l0b=[later, first])             # in any order
+    assert [o.k for o in rep.offsets] == [1, 0] and rep.calibration == 0.0
+    edge = rs.T0 + 70.05 + 0.5 * sum(rep.lead)                        # zero-Doppler time of the beam centre's crossing
+    period = C / (2 * 48e6)
+    np.testing.assert_allclose(rep.shift(np.array([edge - 0.1, edge + 0.1])), [period, 0.0])
+    np.testing.assert_allclose(rep(edge - 0.1, 9e5), period)          # any range; callable as a range_shift
+    half = 0.5 * rep.aperture
+    t = np.array([rs.T0 + 70.0 + rep.lead[1] + half + 0.1, edge, rs.T0 + 70.1 + rep.lead[0] - half - 0.1, np.nan])
+    assert rep.transition(t).tolist() == [False, True, False, False]
+    assert "k = 1" in rep.summary() and "first" in rep.summary()
+
+
+def test_an_l0b_moved_before_focusing_counts_as_right(tmp_path):
+    import json
+
+    orbit = rs.orbit()
+    grid = rs.radar_grid(length=20 * 1520, width=400, sensing_start=rs.T0 + 60.0)
+    rslc = _write_rslc(tmp_path / "rslc.h5", grid, orbit, 1909.6, "NISAR_L0_PR_RRSD_TEST")
+    path = _write_range_l0b(tmp_path / "l0b.h5", MODE_20, [1404935], start=rs.T0 + 40.0, lines_each=1900 * 60)
+    with h5py.File(rslc, "r+") as f:
+        f["science/LSAR/RSLC"].attrs[l0b.RANGE_MARK] = np.bytes_(json.dumps({"l0b__A": 3.12}))
+    rep = l0b.range_report(rslc, "A", l0b=[path], calibration=0.5)
+    assert rep.offsets[0].corrected and rep.shift(rs.T0 + 65.0) == 0.5
+
+
 def _report(problems, span=(90.0, 120.0), prf=1909.6, expected=1909.6):
     return l0b.TimingReport(granule="x", timings=[], problems=problems, prf_product=prf, prf_expected=expected,
                             prf_commanded=1909.6, span=span, lead=(2.0, 2.3), aperture=2.8)

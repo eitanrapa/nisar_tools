@@ -78,17 +78,41 @@ only in part. ISCE3 marks that strip correctly, and nothing recovers it.
 
 ## Band B's range
 
-Band B's slant ranges are off by whole periods of the 48 MHz clock it is decimated from (3.12 m each): constant within
-a data window (they update every ~10 s), the same on most dates of a track, and on some granules different across
-range. On a pair it does not misregister B against itself, but it misplaces B against A, and a split-spectrum screen
-then mistakes the deformation's range gradient for ionosphere (about 12 times the offset times the gradient).
-`band_offset` measures the offset per data window and range bin by cross-correlating the two bands' amplitudes,
-both in one polarization (HH where both bands have it, or `polarization=`: granules list them in either order);
-`geocode_rslc(range_shift={"B": band_offset(rslc).shift})` removes it.
+Band B of an RSLC can lie up to 21.9 m too far in slant range, by whole periods of the radar's 48 MHz clock (3.12 m
+each): the same throughout each L0B it was made from, and often different between L0Bs and dates. The L0B processor
+starts every band's slant-range axis where the file's earliest receive window opens, though band B's samples start
+elsewhere, and ISCE3 takes the axis as it is. The receive window opens a little earlier or later every ~10 s, and the
+error follows from its settings alone:
+
+- each line's band-B samples start 35 clocks (of 240 MHz) before its window opens;
+- an L0B with several windows has band B resampled onto one grid, that of the window whose opening falls furthest past
+  the earliest one modulo a band-B sample (40 clocks), and its axis leaves that lag out.
+
+So band B lies (35 - lag) clocks too far, k = 7 - lag / 5 clock periods: 7 in an L0B with a single window, 0 in most
+long ones. On a pair it misplaces band B against band A, and against itself where the dates' k differ; a split-spectrum
+screen then mistakes the deformation's range gradient for ionosphere (about 12 times the offset times the gradient).
+`range_report` reads k from the L0Bs the RSLC names (remotely, about 50-150 MB each) and `geocode_rslc` corrects it:
+
+```python
+from nisar_tools.l0b import range_report
+
+report = range_report(rslc)                       # band B's, by L0B; the RSLC's own L0Bs, read remotely
+print(report.summary())
+gslc = geocode_rslc(rslc, "data/", dem, range_shift={"B": report})
+```
+
+The correction also holds band B's measured calibration, 0.98 m against band A. Where k changes from one L0B to the
+next, the image within half an aperture of the edge mixes echoes placed in two ways: band B's mask is 0 there. In
+NISAR's 20 MHz modes band A's samples can be misplaced alike, by one clock period (3.1 m) at most:
+`range_report(rslc, "A")` gives it, 0 in the 40 MHz modes. Radar modes the rule was not checked in are refused.
+
+`band_offset` measures the offset on the RSLC itself, as a check or where its L0Bs cannot be read: per data window and
+range bin, by cross-correlating the two bands' amplitudes in one polarization (HH where both bands have it, or
+`polarization=`: granules list them in either order). `geocode_rslc(range_shift={"B": band_offset(rslc).shift})`
+applies it.
 
 The measured offset also holds the ionosphere: B, the higher band, is delayed 0.0217 m less per slant TECU, so dusk
 passes (35-55 slant TECU) read about a metre below the clock-period levels. With a `tec_file`, which removes each band's
-own delay, `geocode_rslc` takes that part out of the measured offset; a plain callable, such as the level k x 3.1228 m
-+ 0.98 m, is applied as given. The amplitudes of two bands that do not overlap in frequency correlate only through the
-scene's texture, so a whole frame can read between levels. Where it matters, check the change between two dates
-instead: dense offsets of each band, date 1 against date 2, differ only by B's change against A.
+own delay, `geocode_rslc` takes that part out of the measured offset; `range_report`'s, which holds none, and any other
+callable are applied as given. The amplitudes of two bands that do not overlap in frequency correlate only through the
+scene's texture, so a whole frame can read between levels.

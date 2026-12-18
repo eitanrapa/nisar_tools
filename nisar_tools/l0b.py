@@ -24,6 +24,12 @@ zero-Doppler time, and gives the one-pulse azimuth shift that
 ISCE3 v0.25.16 also leaves the first data-window segment of every datatake out
 of the RSLC's valid samples, though it focuses its echoes: `masked_segments`
 finds such segments, and `TimingReport.repair_mask` restores them.
+
+The L0B processor starts each band's slant-range axis at the file's earliest
+receive window, which is not where the band's samples start, so band B's
+echoes are placed up to 21.9 m too far. `range_offset` reads the error from
+the windows, and `range_report` places it in an RSLC, for
+`geocode_rslc(range_shift=)`.
 """
 
 import dataclasses
@@ -35,6 +41,14 @@ import numpy as np
 from . import radar
 
 RRSD = "science/LSAR/RRSD"
+#: The radar's clock (Hz): receive windows, pulse intervals and every band's samples are whole counts of it.
+CLOCK_HZ = 240e6
+#: A band's samples in each line start this many clocks after its receive window opens, less one sample.
+WINDOW_LATENCY = 5
+#: Where the L0B processor starts each band's slant-range axis after the earliest receive window's opening, modulo the
+#: band's sample (clocks), by radar mode: the chirps of bands A and B (clocks). The same in every L0B checked of these
+#: modes (processors r05.02 and r05.03); band A's 48 MHz samples fall on every window opening, so it needs none.
+AXIS_PHASE = {(7848, 1056): {"B": 10.1351}, (4944, 1056): {"A": 3.135, "B": 34.1351}}
 #: A tag this close (s) to its fitted table time counts as consistent.
 TOLERANCE = 10e-6
 #: Only tags this close (s) to the first fit, then to the second, refine it: a consistent tag can still be microseconds
@@ -819,6 +833,146 @@ def masked_segments(source, frequency="A", tx=None):
 
 
 @dataclasses.dataclass
+class RangeOffset:
+    """How far an L0B's slant-range axis puts a band's echoes beyond where they are (`range_offset`).
+
+    `openings` are the distinct times its receive windows open after the
+    transmission (clocks of 240 MHz), `sample` the band's sample spacing and
+    `lag` how far past the earliest opening the others fall at most, modulo a
+    sample (clocks). `clocks` is the error: `sample - 5 - lag`, or 0 where the
+    axis already starts at the samples (`corrected`). `start` and `end` are the
+    first and last pulses' times (s since `epoch`).
+    """
+
+    granule: str
+    frequency: str
+    epoch: np.datetime64
+    start: float
+    end: float
+    sample: int
+    openings: np.ndarray
+    lag: int
+    clocks: int
+    corrected: bool = False
+
+    @property
+    def offset(self):
+        """Metres the band lies too far: take them off the L0B's `slantRange`, add them to a target's range to find
+        its samples."""
+        return self.clocks * radar.SPEED_OF_LIGHT / (2.0 * CLOCK_HZ)
+
+    @property
+    def k(self):
+        """The error in whole periods of the 48 MHz clock (3.1228 m each)."""
+        return round(self.clocks / 5)
+
+    def summary(self):
+        """One line, for logs."""
+        if self.corrected:
+            return f"{self.granule}: band {self.frequency}'s slant range already starts at its samples"
+        return (f"{self.granule}: band {self.frequency} placed {self.offset:.2f} m too far (k = {self.k}); "
+                f"{self.openings.size} receive window(s), lag {self.lag} of {self.sample} clocks")
+
+
+def range_offset(source, frequency="B", tx=None):
+    """How far an L0B's slant-range axis is off for a band, from its receive windows alone.
+
+    The radar's receive window opens a few hundred clocks (of 240 MHz) earlier
+    or later every ~10 s. In each line a band's samples start 5 clocks after
+    the opening, less one sample: 35 clocks before it for band B (6 MHz, 40
+    clocks a sample). The L0B processor puts all of a file's lines on one sample
+    grid, that of the window whose opening falls furthest past the earliest one
+    modulo a sample (`lag`), resampling the rest, and starts the axis at the
+    earliest opening all the same. The band is then placed `sample - 5 - lag`
+    clocks too far: up to 35 clocks, 21.9 m, for band B, always that in an L0B
+    with one receive window, and 0 where a window opens 35 clocks past the
+    earliest, as in most long L0Bs. Band A is right in NISAR's 40 MHz modes
+    (48 MHz samples, 5 clocks), and 3.1 m too far in an L0B of a 20 MHz mode
+    (24 MHz, 10 clocks) whose windows all open a whole sample apart.
+
+    Found with the calibration loopback and RSLCs in L0Bs of processors r05.02
+    and r05.03 (P05023 and P05036), in the radar modes of `AXIS_PHASE`.
+
+    Parameters
+    ----------
+    source : str, Path or h5py.File
+        A local L0B, an `https://` URL of one, or an open file. Reads every
+        line's window settings: about 50-150 MB of a remote L0B.
+    frequency : str
+        The band.
+    tx : str, optional
+        The transmit group (default: the band's first).
+
+    Returns
+    -------
+    RangeOffset
+        With `corrected` set, and no offset, where the axis already starts at
+        the band's samples, as after a fix of the processor.
+
+    Raises
+    ------
+    ValueError
+        Where the axis starts neither there nor where those processors put it,
+        or the radar mode is not one of `AXIS_PHASE`: its error is not known.
+    """
+    f, close, name = _open(source)
+    try:
+        ident = f.get("science/LSAR/identification")
+        if ident is not None and "granuleId" in ident:
+            name = _decode(ident["granuleId"][()])
+        swaths = f[f"{RRSD}/swaths"]
+        if f"frequency{frequency}" not in swaths:
+            raise ValueError(f"{name} has no band {frequency}")
+        band = swaths[f"frequency{frequency}"]
+        g = band[tx or sorted(k for k in band if k.startswith("tx"))[0]]
+        rx = next((k for k in sorted(g) if k.startswith("rx")), None)
+        if rx is None or "RD" not in g[rx] or "slantRange" not in g or "slantRangeSpacing" not in g:
+            raise ValueError(f"{name} holds no receive windows for band {frequency}")
+        spacing = 2.0 * float(g["slantRangeSpacing"][()]) / radar.SPEED_OF_LIGHT * CLOCK_HZ
+        sample = int(round(spacing))
+        if abs(spacing - sample) > 1e-3:
+            raise ValueError(f"{name}: band {frequency}'s samples are {spacing:.3f} clocks apart, not a whole number")
+        rd, wd = (g[f"{rx}/{k}"][()].astype(np.int64) for k in ("RD", "WD"))
+        start_clocks = 2.0 * float(g["slantRange"][0]) / radar.SPEED_OF_LIGHT * CLOCK_HZ
+        epoch = radar.parse_epoch(g["UTCtime"].attrs["units"])
+        first, last = float(g["UTCtime"][0]), float(g["UTCtime"][-1])
+        chirps = []
+        for other in "AB":
+            if f"frequency{other}" in swaths:
+                group = swaths[f"frequency{other}"]
+                group = group[sorted(k for k in group if k.startswith("tx"))[0]]
+                if "chirpDuration" in group:
+                    chirps.append(int(round(float(group["chirpDuration"][()]) * CLOCK_HZ)))
+    finally:
+        if close:
+            f.close()
+    empty = np.iinfo(np.uint32).max
+    used = np.all((rd > 0) & (rd < empty) & (wd < empty), axis=1)
+    openings = np.unique((rd + wd)[used].min(axis=1))
+    if not openings.size or np.any(openings % WINDOW_LATENCY):
+        raise ValueError(f"{name} has no receive windows on the radar's 48 MHz samples")
+    lag = int(((openings - openings[0]) % sample).max())
+    clocks = sample - WINDOW_LATENCY - lag
+    corrected = False
+    if sample > WINDOW_LATENCY:
+        phase = AXIS_PHASE.get(tuple(chirps), {}).get(frequency)
+        if phase is None:
+            raise ValueError(f"{name}: band {frequency}'s slant range has not been checked in this radar mode "
+                             f"(chirps of {' and '.join(f'{c / CLOCK_HZ * 1e6:.1f}' for c in chirps)} us)")
+
+        def at(p):
+            return abs((start_clocks - openings[0] - p + sample / 2) % sample - sample / 2) < 0.5
+
+        if not at(phase):
+            if not at(phase - clocks):
+                raise ValueError(f"{name}: band {frequency}'s slant range starts neither where the L0B processors "
+                                 "r05.02 and r05.03 put it nor at its samples; its offset is not known")
+            clocks, corrected = 0, True
+    return RangeOffset(granule=name, frequency=frequency, epoch=epoch, start=first, end=last, sample=sample,
+                       openings=openings, lag=lag, clocks=clocks, corrected=corrected)
+
+
+@dataclasses.dataclass
 class TimingReport:
     """The pulse timing behind one RSLC, placed in its zero-Doppler time (`timing_report`).
 
@@ -1048,6 +1202,122 @@ def timing_report(rslc, l0b=None, frequency="A", tolerance=TOLERANCE):
         return TimingReport(granule=r.granule_id or Path(r.path).stem, timings=timings, problems=problems,
                             prf_product=prf_product, prf_expected=expected, prf_commanded=commanded, span=span,
                             lead=(lead_min, lead_max), aperture=aperture, masked=masked)
+    finally:
+        if own:
+            r.close()
+
+
+#: Attribute of an RSLC's `science/LSAR/RSLC` group naming the L0B bands (`granule__band`) whose slant-range axis was
+#: moved to their samples before focusing (`nisar_tools.focus.run_focus`), as JSON: metres by name.
+RANGE_MARK = "nisar_tools_range_offsets_removed"
+
+
+def _ranges_corrected(rslc):
+    """The `granule__band` names of `RANGE_MARK`, empty for an RSLC focused as the L0Bs say."""
+    import json
+
+    mark = rslc._root.attrs.get(RANGE_MARK)
+    return set() if mark is None else set(json.loads(_decode(mark)))
+
+
+@dataclasses.dataclass
+class RangeReport:
+    """A band's slant-range error over an RSLC, from the L0Bs it was focused from (`range_report`).
+
+    Pass it as `geocode_rslc(range_shift={"B": report})`. `offsets` are the L0Bs'
+    `RangeOffset`s and `times` their first and last pulses (s since the RSLC's
+    epoch), in order. `calibration` (m) is added everywhere: band B's own
+    measured delay, which the L0B's windows do not show. Within half an aperture
+    of an edge between L0Bs whose offsets differ, the image mixes echoes placed
+    by both (`transition`).
+    """
+
+    granule: str
+    frequency: str
+    offsets: list
+    times: np.ndarray
+    lead: tuple
+    aperture: float
+    calibration: float
+
+    def __call__(self, t, r=None):
+        return self.shift(t, r)
+
+    def shift(self, t, r=None):
+        """Metres to add to the band's slant range at zero-Doppler time `t` (and any range `r`): its L0B's offset and
+        the calibration."""
+        pulse = np.asarray(t, float) - 0.5 * sum(self.lead)           # when the beam centre crossed the target
+        edges = 0.5 * (self.times[:-1, 1] + self.times[1:, 0])
+        metres = np.array([o.offset for o in self.offsets])
+        return metres[np.searchsorted(edges, pulse)] + self.calibration
+
+    def transition(self, t):
+        """Where the aperture takes in echoes of two L0Bs with different offsets."""
+        t = np.asarray(t, float)
+        half, out = 0.5 * self.aperture, np.zeros(np.shape(t), bool)
+        for i in range(len(self.offsets) - 1):
+            if self.offsets[i].clocks != self.offsets[i + 1].clocks:
+                out |= ((t >= self.times[i + 1, 0] + self.lead[0] - half)
+                        & (t <= self.times[i, 1] + self.lead[1] + half))
+        return out
+
+    def summary(self):
+        """One line per L0B, for logs."""
+        rows = [f"{self.granule}: band {self.frequency}'s slant range by L0B (plus {self.calibration} m calibration)"]
+        return "\n".join(rows + [f"  {a:9.1f}..{b:9.1f} s  {o.summary()}"
+                                 for o, (a, b) in zip(self.offsets, self.times)])
+
+
+def range_report(rslc, frequency="B", l0b=None, calibration=None):
+    """A band's slant-range error over an RSLC, from the receive windows of the L0Bs it was focused from.
+
+    Parameters
+    ----------
+    rslc : str, Path or `nisar_tools.rslc.RSLC`
+    frequency : str
+        The band. Band A is right in NISAR's 40 MHz modes (see `range_offset`).
+    l0b : list, optional
+        The L0Bs: local paths, URLs or `RangeOffset`s. Default: the RSLC's
+        `l0bGranules`, looked up on ASF and read remotely (their window
+        settings, about 50-150 MB each).
+    calibration : float, optional
+        Metres added to every offset. Default: `nisar_tools.qa.B_CALIBRATION_M`
+        for band B, 0 for band A.
+
+    Returns
+    -------
+    RangeReport
+        An L0B whose axis was corrected before focusing (`nisar_tools.focus.refocus`)
+        counts as right.
+    """
+    from .qa import B_CALIBRATION_M
+    from .rslc import RSLC
+
+    own = not isinstance(rslc, RSLC)
+    r = RSLC(rslc) if own else rslc
+    try:
+        if frequency not in r.frequencies:
+            raise ValueError(f"{r.granule_id or Path(r.path).stem} has no band {frequency}")
+        if l0b is None:
+            from .download import l0b_url
+
+            names = r._root["metadata/processingInformation/inputs/l0bGranules"][()]
+            l0b = [l0b_url(Path(_decode(n)).stem) for n in np.atleast_1d(names)]
+        done = _ranges_corrected(r)
+        offsets = []
+        for x in l0b:
+            o = x if isinstance(x, RangeOffset) else range_offset(x, frequency)
+            if f"{o.granule}__{frequency}" in done:
+                o = dataclasses.replace(o, clocks=0, corrected=True)
+            offsets.append(o)
+        lead, aperture = _beam_geometry(r, frequency)
+        epoch = [(o.epoch - r.ref_epoch) / np.timedelta64(1, "s") for o in offsets]
+        order = np.argsort([e + o.start for e, o in zip(epoch, offsets)])
+        times = np.array([[epoch[i] + offsets[i].start, epoch[i] + offsets[i].end] for i in order]).reshape(-1, 2)
+        return RangeReport(granule=r.granule_id or Path(r.path).stem, frequency=frequency,
+                           offsets=[offsets[i] for i in order], times=times, lead=lead, aperture=aperture,
+                           calibration=(B_CALIBRATION_M if frequency == "B" else 0.0) if calibration is None
+                           else float(calibration))
     finally:
         if own:
             r.close()

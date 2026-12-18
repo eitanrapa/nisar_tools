@@ -9,7 +9,10 @@ change how the echoes were added up, and only refocusing the L0B undoes them:
 - the **edge of a slip** inside the area of interest, where one synthetic aperture mixes good and slipped echoes;
 - **echo removed by RFI mitigation**, which ISCE3 v0.25.16 does to clean echo beside swath edges and gaps.
 
-Otherwise use the RSLC, or another date.
+Otherwise use the RSLC, or another date. A refocused RSLC has band B where it belongs, except its 0.98 m calibration:
+`run_focus` hands ISCE3 each L0B's slant-range axes moved to where the bands' samples start
+(`nisar_tools.l0b.range_offset`; the findings are in `range_offsets.txt`), and names them in the output so that
+`range_report` does not correct them again.
 
 ```python
 from nisar_tools.focus import focus_inputs, run_focus

@@ -19,7 +19,9 @@ ISCE3 focuses an L0B's pulse tags as stored. `focus_inputs` repairs them
 (`nisar_tools.l0b.pulse_timings`: slipped, squeezed, relabelled or corrupt
 tags, timed from the commanded pulse sequence and the transmit loopback in the
 echoes) and `run_focus` hands the repaired times to ISCE3's L0B reader at run
-time, so any ISCE3 does the repair. It also patches in the focusing fixes
+time, so any ISCE3 does the repair. Each band's slant-range axis is handed over
+the same way, moved to where the L0B's samples start
+(`nisar_tools.l0b.range_offset`). It also patches in the focusing fixes
 ISCE3's develop branch has made since v0.25.16 where the ISCE3 it runs lacks
 them: TX weights before the first calibration line, sub-swath pieces that
 overlap by a sample, and data-window segments that start without echo (a
@@ -38,7 +40,9 @@ v0.25.16 reproduces production, defects included.
   local output;
 - `pulse_times.npz`, the repaired times of every L0B's bands and transmit
   polarizations (every echo's time from the pulse sequence fitted to its tags),
-  and `pulse_timing.txt`, what `nisar_tools.l0b.pulse_timing` finds in them.
+  and `pulse_timing.txt`, what `nisar_tools.l0b.pulse_timing` finds in them;
+- `range_offsets.json`, how far each L0B's bands are placed in slant range, and
+  `range_offsets.txt`, what `nisar_tools.l0b.range_offset` finds in them.
 """
 
 import datetime as _dt
@@ -54,18 +58,20 @@ from . import radar
 
 #: Environment variable naming the Python interpreter of an ISCE3 environment.
 ISCE3_PYTHON_ENV = "NISAR_TOOLS_ISCE3_PYTHON"
-#: Run in ISCE3's interpreter: `python -c _FOCUS_WRAPPER POLS TIMES FIXES RUNCONFIG`, where POLS restricts the
+#: Run in ISCE3's interpreter: `python -c _FOCUS_WRAPPER POLS TIMES RANGES FIXES RUNCONFIG`, where POLS restricts the
 #: polarizations (v0.25.16 has no option for it), TIMES (an `.npz` from `focus_inputs`) replaces the pulse times
-#: its L0B reader returns, and FIXES (`develop`) patches in the focusing fixes ISCE3's develop branch has made since
-#: v0.25.16, each only where this ISCE3's own code still lacks it; `-` for any of them leaves ISCE3 as it is.
+#: its L0B reader returns, RANGES (a `.json` from it) moves the slant ranges it returns, and FIXES (`develop`) patches
+#: in the focusing fixes ISCE3's develop branch has made since v0.25.16, each only where this ISCE3's own code still
+#: lacks it; `-` for any of them leaves ISCE3 as it is.
 _FOCUS_WRAPPER = """
 import inspect
+import json
 import sys
 from pathlib import Path
 import numpy as np
 import nisar.workflows.focus as focus
 from nisar.products.readers.Raw import Raw
-pols, times, fixes, runconfig = sys.argv[1:5]
+pols, times, ranges, fixes, runconfig = sys.argv[1:6]
 
 
 def source_of(function):
@@ -99,6 +105,17 @@ if times != "-":
             return file_epoch, t
         return epoch, t + (file_epoch - epoch).total_seconds()
     owner.getPulseTimes = get_pulse_times
+if ranges != "-":
+    # Each band's slant-range axis moved to where its samples start (nisar_tools.l0b.range_offset): the valid
+    # samples and the band-B transmit delay the reader takes from it move too.
+    offsets = json.loads(Path(ranges).read_text())
+    owner = next(c for c in Raw.__mro__ if "getRanges" in c.__dict__)
+    stored = owner.getRanges
+    def get_ranges(self, frequency="A", tx="H"):
+        r = stored(self, frequency, tx)
+        entry = offsets.get(Path(self.filename).name + "__" + frequency)
+        return type(r)(r.first - entry["metres"], r.spacing, len(r)) if entry else r
+    owner.getRanges = get_ranges
 if fixes != "-":
     # TX weights of the lines before the first BCAL line, normalised by it (develop 92d85c4f6). Every later step of
     # compute_transmit_pattern_weights acts line by line, so it is applied to the output: each line whose value
@@ -295,6 +312,44 @@ def _repair_pulse_times(l0bs, workdir):
     (workdir / "pulse_timing.txt").write_text("\n".join(lines) + "\n")
 
 
+def _repair_ranges(l0bs, workdir):
+    """Write how far each L0B's bands are placed in slant range to `range_offsets.json` and the findings to
+    `range_offsets.txt`. Bands `range_offset` cannot judge are left as stored."""
+    import json
+
+    from .l0b import range_offset
+
+    offsets, lines = {}, []
+    for path in l0bs:
+        for frequency in "AB":
+            try:
+                found = range_offset(path, frequency)
+            except ValueError as error:
+                lines.append(f"{error}; left as stored")
+                continue
+            lines.append(found.summary())
+            if found.clocks:
+                offsets[f"{Path(path).name}__{frequency}"] = {"metres": found.offset, "granule": found.granule}
+    (workdir / "range_offsets.json").write_text(json.dumps(offsets, indent=1))
+    (workdir / "range_offsets.txt").write_text("\n".join(lines) + "\n")
+
+
+def _mark_ranges(rslc, ranges):
+    """Name in an RSLC the L0B bands whose slant-range axis was moved before focusing (`nisar_tools.l0b.RANGE_MARK`),
+    so that `range_report` does not correct them again."""
+    import json
+
+    import h5py
+
+    from .l0b import RANGE_MARK
+
+    moved = {f"{v['granule']}__{key.rsplit('__', 1)[1]}": v["metres"]
+             for key, v in json.loads(Path(ranges).read_text()).items()}
+    if moved and Path(rslc).exists():
+        with h5py.File(rslc, "r+") as f:
+            f["science/LSAR/RSLC"].attrs[RANGE_MARK] = np.bytes_(json.dumps(moved))
+
+
 def focus_inputs(rslc, workdir, *, l0b_dir=None, ancillary_dir=None, dem=None, download=True, window=None):
     """Prepare everything to refocus an RSLC the way production did. Returns the runconfig path.
 
@@ -343,6 +398,7 @@ def focus_inputs(rslc, workdir, *, l0b_dir=None, ancillary_dir=None, dem=None, d
                 raise FileNotFoundError(f"missing L0B(s) in {l0b_dir}: {', '.join(missing)}")
             dl.download_l0b(l0b_dir, missing)
         _repair_pulse_times(l0bs, workdir)
+        _repair_ranges(l0bs, workdir)
         calibration = {}
         for name in _input_names(r, "auxcalFiles"):
             path = ancillary_dir / name
@@ -410,7 +466,10 @@ def run_focus(runconfig, *, python=None, threads=None, polarizations=None, repai
         L0B holds). Each polarization costs as much as the first.
     repair : bool
         Focus with the repaired pulse times `focus_inputs` wrote beside the
-        runconfig (`pulse_times.npz`), not the L0B's tags as stored, and with
+        runconfig (`pulse_times.npz`), not the L0B's tags as stored, with each
+        band's slant ranges where its samples are (`range_offsets.json`, where
+        `focus_inputs` wrote one; the output names them, so that
+        `nisar_tools.l0b.range_report` does not correct them again), and with
         the focusing fixes ISCE3's develop branch has made since v0.25.16 (TX
         weights before the first calibration line, sub-swath pieces that
         overlap by a sample, data-window segments that start without echo),
@@ -432,8 +491,11 @@ def run_focus(runconfig, *, python=None, threads=None, polarizations=None, repai
     times = runconfig.with_name("pulse_times.npz")
     if repair and not times.exists():
         raise FileNotFoundError(f"no repaired pulse times at {times}: run focus_inputs, or repair=False")
+    ranges = runconfig.with_name("range_offsets.json")
+    move = repair and ranges.exists()
     command = [python, "-c", _FOCUS_WRAPPER, ",".join(polarizations) if polarizations else "-",
-               str(times) if repair else "-", "develop" if repair else "-", str(runconfig)]
+               str(times) if repair else "-", str(ranges) if move else "-", "develop" if repair else "-",
+               str(runconfig)]
     logfile = runconfig.with_name("focus.log")
     start = time.perf_counter()
     log(f"focusing {runconfig} with {python} ({_dt.datetime.now():%H:%M})")
@@ -441,6 +503,8 @@ def run_focus(runconfig, *, python=None, threads=None, polarizations=None, repai
         proc = subprocess.run(command, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=runconfig.parent)
     if proc.returncode:
         raise RuntimeError(f"focus failed (exit {proc.returncode}); see {logfile}")
+    if move:
+        _mark_ranges(output, ranges)
     log(f"wrote {output} in {time.perf_counter() - start:.0f} s")
     return output
 

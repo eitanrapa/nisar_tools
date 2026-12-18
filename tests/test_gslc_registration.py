@@ -183,6 +183,34 @@ def test_a_timing_report_zeroes_the_mask_in_a_slips_transition():
     np.testing.assert_allclose(a1 - a0, [0.0, 0.0, -grid.prf / 1909.6], atol=1e-6)
 
 
+def test_a_range_report_moves_the_band_and_zeroes_the_mask_where_two_l0bs_mix():
+    from nisar_tools import l0b
+
+    orbit = rs.orbit()
+    grid = rs.radar_grid(length=64, width=64)
+    doppler = rs.constant_doppler(grid, 950.0)
+    x, y = _map_points(grid, orbit, [10.0, 30.0, 50.0], [30.0, 30.0, 30.0])
+    t_mid = grid.sensing_start + 30.0 / grid.prf
+
+    def part(clocks):
+        return l0b.RangeOffset(granule=f"l0b{clocks}", frequency="B", epoch=rs.EPOCH, start=0.0, end=0.0, sample=40,
+                               openings=np.array([1403430]), lag=35 - clocks, clocks=clocks)
+
+    report = l0b.RangeReport(granule="x", frequency="B", offsets=[part(35), part(5)],
+                             times=np.array([[0.0, t_mid - 2.0], [t_mid - 2.0, 1e9]]), lead=(2.0, 2.0),
+                             aperture=8.0 / grid.prf, calibration=0.98)
+    valid = [np.column_stack([np.zeros(grid.length), np.full(grid.length, grid.width)]).astype(np.int64)]
+    _, _, _, a0, g0, _, m0 = pixel_radar_indices(x, y, 32617, _FlatDEM(), grid, orbit, doppler, valid)
+    _, _, _, a1, g1, _, m1 = pixel_radar_indices(x, y, 32617, _FlatDEM(), grid, orbit, doppler, valid,
+                                                 range_shift=report)
+    assert list(m0) == [1, 1, 1] and list(m1) == [1, 0, 1]          # within 4 lines of the edge
+    period = radar.SPEED_OF_LIGHT / (2 * 48e6)
+    expected = report.shift(grid.sensing_start + a0 / grid.prf)
+    np.testing.assert_allclose(expected[[0, 2]], [7 * period + 0.98, period + 0.98])
+    np.testing.assert_allclose((g1 - g0) * grid.range_pixel_spacing, expected, atol=1e-6)
+    np.testing.assert_allclose(a1, a0, atol=1e-9)
+
+
 def test_geocoding_repairs_the_mask_unless_isce3s_masks_are_kept():
     from nisar_tools.gslc_geocode import _valid_samples
 

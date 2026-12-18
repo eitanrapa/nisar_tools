@@ -6,11 +6,13 @@
 - `check_pair`: two dates must have been focused alike before they are
   interferometrically combined.
 - `band_offset`: band B's slant ranges are off by whole periods of the 48 MHz
-  sampling clock (3.12 m each), constant within a ~10 s data window and the same
-  on most dates of a track. It misplaces B against A, which turns the
-  deformation's range gradient into split-spectrum screen error; the offset it
-  measures is what `geocode_rslc(range_shift=)` corrects B with (less B's
-  dispersive delay against A where a TEC correction already removes it).
+  clock (3.12 m each), constant within each L0B the RSLC was made from: the L0B
+  processor's axes do not start where band B's samples do. It misplaces B
+  against A, which turns the deformation's range gradient into split-spectrum
+  screen error. `nisar_tools.l0b.range_report` reads the error from the L0Bs;
+  this measures it on the RSLC. Either is what `geocode_rslc(range_shift=)`
+  corrects B with (this one less B's dispersive delay against A where a TEC
+  correction already removes it).
 
 The pulse timing behind an RSLC is checked by `nisar_tools.l0b.timing_report`.
 """
@@ -368,6 +370,9 @@ def band_offset(rslc, step=1.0, bins=6, window=4096, lines=512, group=32, min_pe
                 limits=(-40.0, 5.0), margin=0.5, agree=0.75, min_blocks=2, ionosphere=IONOSPHERE_GUESS_M,
                 calibration=B_CALIBRATION_M, polarization=None):
     """Measure band B's slant-range offset against band A on the same ground.
+
+    `nisar_tools.l0b.range_report` gives the offset from the L0Bs' receive
+    windows instead, exactly; this is its check on the image.
 
     Every `step` seconds, a `lines`-line block of A, low-passed to B's
     bandwidth, and of B, upsampled to A's sampling, are reduced to

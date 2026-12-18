@@ -7,6 +7,7 @@ its place, so these run without it.
 import os
 import stat
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -209,7 +210,7 @@ def _runconfig(tmp_path, times=True):
 def test_run_focus_hands_the_repaired_times_to_isce3(tmp_path):
     out = focus.run_focus(_runconfig(tmp_path), python=_fake_isce3(tmp_path), threads=6, log=lambda *a: None)
     assert out == tmp_path / "out.h5"
-    assert _args(tmp_path) == ["-c", focus._FOCUS_WRAPPER, "-", str(tmp_path / "pulse_times.npz"), "develop",
+    assert _args(tmp_path) == ["-c", focus._FOCUS_WRAPPER, "-", str(tmp_path / "pulse_times.npz"), "-", "develop",
                                str(tmp_path / "run.yaml")]
     assert (tmp_path / "env.txt").read_text().split() == ["6", "TRUE"]
     assert (tmp_path / "focus.log").exists()
@@ -218,7 +219,7 @@ def test_run_focus_hands_the_repaired_times_to_isce3(tmp_path):
 def test_run_focus_selects_polarizations_and_can_keep_the_tags(tmp_path):
     focus.run_focus(_runconfig(tmp_path), python=_fake_isce3(tmp_path), polarizations=["HH"], repair=False,
                     log=lambda *a: None)
-    assert _args(tmp_path)[2:] == ["HH", "-", "-", str(tmp_path / "run.yaml")]
+    assert _args(tmp_path)[2:] == ["HH", "-", "-", "-", str(tmp_path / "run.yaml")]
 
 
 def test_run_focus_needs_an_interpreter_and_the_times(tmp_path, monkeypatch):
@@ -253,6 +254,9 @@ def _fake_nisar(monkeypatch, tags):
         def __init__(self, filename):
             self.filename = filename
 
+        def getRanges(self, frequency="A", tx="H"):
+            return Linspace(8.0e5, 25.0, 6633)
+
         def getPulseTimes(self, frequency=None, tx=None, epoch=None):
             file_epoch = datetime.datetime(2026, 1, 1)
             t = tags.copy()
@@ -262,6 +266,13 @@ def _fake_nisar(monkeypatch, tags):
 
     class Raw(RawBase):
         pass
+
+    class Linspace:                                                  # isce3.core.Linspace's reading side
+        def __init__(self, first, spacing, size):
+            self.first, self.spacing, self.size = first, spacing, size
+
+        def __len__(self):
+            return self.size
 
     seen = {}
     focus_mod = types.ModuleType("nisar.workflows.focus")
@@ -281,7 +292,7 @@ def test_the_wrapper_keeps_only_the_named_channels(monkeypatch):
     import sys
 
     seen, _ = _fake_nisar(monkeypatch, np.zeros(3))
-    monkeypatch.setattr(sys, "argv", ["-c", "HH", "-", "-", "run.yaml"])
+    monkeypatch.setattr(sys, "argv", ["-c", "HH", "-", "-", "-", "run.yaml"])
     exec(focus._FOCUS_WRAPPER, {})
     assert seen["argv"] == ["-c", "run.yaml"]
     assert sorted((c.freq_id, c.pol) for c in seen["mode"]) == [("A", "HH"), ("B", "HH")]
@@ -294,7 +305,7 @@ def test_the_wrapper_hands_the_reader_the_repaired_times(monkeypatch, tmp_path):
     tags, fixed = np.array([10.0, 10.5, 10.5]), np.array([10.0, 10.5, 11.0])
     np.savez(tmp_path / "times.npz", **{"l0b.h5__A__txH": fixed})
     seen, Raw = _fake_nisar(monkeypatch, tags)
-    monkeypatch.setattr(sys, "argv", ["-c", "-", str(tmp_path / "times.npz"), "-", "run.yaml"])
+    monkeypatch.setattr(sys, "argv", ["-c", "-", str(tmp_path / "times.npz"), "-", "-", "run.yaml"])
     exec(focus._FOCUS_WRAPPER, {})
     assert seen["argv"] == ["-c", "run.yaml"]
     np.testing.assert_array_equal(Raw("/data/l0b.h5").getPulseTimes("A", "H")[1], fixed)
@@ -302,6 +313,62 @@ def test_the_wrapper_hands_the_reader_the_repaired_times(monkeypatch, tmp_path):
     epoch, t = Raw("/data/l0b.h5").getPulseTimes("A", "H", epoch=datetime.datetime(2025, 12, 31, 23, 59))
     np.testing.assert_array_equal(t, fixed + 60.0)
     np.testing.assert_array_equal(Raw("/data/other.h5").getPulseTimes("A", "H")[1], tags)   # not repaired
+
+
+def test_the_wrapper_moves_each_bands_range_axis(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    path = tmp_path / "ranges.json"
+    path.write_text(json.dumps({"l0b.h5__B": {"metres": 21.8596, "granule": "l0b"}}))
+    seen, Raw = _fake_nisar(monkeypatch, np.zeros(3))
+    monkeypatch.setattr(sys, "argv", ["-c", "-", "-", str(path), "-", "run.yaml"])
+    exec(focus._FOCUS_WRAPPER, {})
+    moved = Raw("/data/l0b.h5").getRanges("B", "H")
+    assert moved.first == pytest.approx(8.0e5 - 21.8596) and (moved.spacing, len(moved)) == (25.0, 6633)
+    assert Raw("/data/l0b.h5").getRanges().first == 8.0e5            # band A of this L0B is right
+    assert Raw("/data/other.h5").getRanges("B").first == 8.0e5
+
+
+def _window_l0b(path, n=2000):
+    """Band A at 48 MHz and band B of an L0B with one receive window: band B 21.9 m too far."""
+    from nisar_tools import l0b
+
+    with h5py.File(path, "w") as f:
+        f["science/LSAR/identification/granuleId"] = np.bytes_(Path(path).stem)
+        for band, step, chirp, phase in (("A", 5, 7848, 2.5), ("B", 40, 1056, l0b.AXIS_PHASE[(7848, 1056)]["B"])):
+            tx = f.create_group(f"science/LSAR/RRSD/swaths/frequency{band}/txH")
+            tx["slantRange"] = (1407685 + phase + step * np.arange(100)) / l0b.CLOCK_HZ * radar.SPEED_OF_LIGHT / 2
+            tx["slantRangeSpacing"] = step / l0b.CLOCK_HZ * radar.SPEED_OF_LIGHT / 2
+            tx["chirpDuration"] = chirp / l0b.CLOCK_HZ
+            tx["UTCtime"] = np.arange(n) / 1900.0
+            tx["UTCtime"].attrs["units"] = np.bytes_(UNITS)
+            tx["rxH/RD"] = np.full((n, 12), 1402960, np.uint32)
+            tx["rxH/WD"] = np.full((n, 12), 4725, np.uint32)
+    return path
+
+
+def test_range_offsets_reach_isce3_and_are_named_in_the_rslc(tmp_path):
+    import json
+
+    from nisar_tools import l0b
+
+    path = _window_l0b(tmp_path / "NISAR_L0_TEST.h5")
+    focus._repair_ranges([path], tmp_path)
+    offsets = json.loads((tmp_path / "range_offsets.json").read_text())
+    assert list(offsets) == ["NISAR_L0_TEST.h5__B"]
+    assert offsets["NISAR_L0_TEST.h5__B"]["metres"] == pytest.approx(7 * 3.12284, abs=1e-4)
+    findings = (tmp_path / "range_offsets.txt").read_text()
+    assert "band A placed 0.00 m" in findings and "band B placed 21.86 m too far (k = 7)" in findings
+
+    with h5py.File(tmp_path / "out.h5", "w") as f:
+        f.create_group("science/LSAR/RSLC")
+    out = focus.run_focus(_runconfig(tmp_path), python=_fake_isce3(tmp_path), log=lambda *a: None)
+    assert _args(tmp_path)[4] == str(tmp_path / "range_offsets.json")
+    with h5py.File(out, "r") as f:
+        assert list(json.loads(f["science/LSAR/RSLC"].attrs[l0b.RANGE_MARK])) == ["NISAR_L0_TEST__B"]
+    focus.run_focus(_runconfig(tmp_path), python=_fake_isce3(tmp_path), repair=False, log=lambda *a: None)
+    assert _args(tmp_path)[2:] == ["-", "-", "-", "-", str(tmp_path / "run.yaml")]
 
 
 # -- the focusing fixes of ISCE3's develop branch, patched in at run time -------------------------
@@ -425,7 +492,7 @@ def _fake_isce3_modules(monkeypatch, tmp_path):
     raw = load("nisar.products.readers.Raw", _RAW)
     beamformer = load("nisar.antenna.beamformer", _BEAMFORMER)
     valid_regions = load("isce3.focus.valid_regions", _VALID_REGIONS)
-    monkeypatch.setattr(sys, "argv", ["-c", "-", "-", "develop", "run.yaml"])
+    monkeypatch.setattr(sys, "argv", ["-c", "-", "-", "-", "develop", "run.yaml"])
     return seen, raw, beamformer, valid_regions
 
 
