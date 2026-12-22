@@ -147,10 +147,13 @@ ionosphere at \(f_A\). What differs between estimators is how the two bands are 
     \]
 
     The non-dispersive term, deformation included, cancels exactly, so \(r\) is small and smooth. It is unwrapped
-    (`unwrap_smooth_phase`), and the screen is \(\phi_\mathrm{io} = r/k\). The unwrapping low-passes \(e^{ir}\), fills
-    gaps with wider Gaussians and runs SNAPHU twice: over the whole grid, and over the data's reach alone, a couple of
-    kilometres past the cells. Each connected piece of the reach takes the whole-grid solution's integer, so the fill
-    of a large gap cannot cut across connected data.
+    (`unwrap_smooth_phase`), and the screen is \(\phi_\mathrm{io} = r/k\). This is the order of
+    [Rosen, Hensley and Chen (2010)](https://doi.org/10.1109/RADAR.2010.5494385): unwrap one band, scale it, subtract
+    it from the other, then unwrap the rest.
+
+    The unwrapping low-passes \(e^{ir}\), fills gaps with wider Gaussians and runs SNAPHU twice: over the whole grid,
+    and over the data's reach alone, a couple of kilometres past the cells. Each connected piece of the reach takes the
+    whole-grid solution's integer, so the fill of a large gap cannot cut across connected data.
 
 - **Which cells.** Coherence above 0.2 in both bands, at least half the pixels valid, and more than 2 km from the trace.
 - **The filter.** ISCE3's ionosphere low-pass filter (`IonosphereFilter.low_pass_filter`), ported in metres: a

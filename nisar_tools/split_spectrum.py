@@ -28,7 +28,9 @@ Near a rupture the GUNW's screen therefore carries a fraction of the deformation
 
        r = phi_B - (f_B/f_A) phi_A = (f_A/f_B - f_B/f_A) d = -0.0861 d
 
-   which holds no deformation at all, and is continuous across the fault;
+   which holds no deformation at all, and is continuous across the fault. The order (unwrap one
+   band, scale it, subtract it from the other, unwrap the rest) is that of Rosen, Hensley and
+   Chen (2010, IEEE Radar Conference, doi:10.1109/RADAR.2010.5494385);
 3. no cycle is moved against a smoothed non-dispersive field; cells near the trace (or of low
    coherence in either band) are masked and filled by the filter, from both sides;
 4. the filter is ISCE3's `IonosphereFilter.low_pass_filter` (guide, outliers, fill, inverse-
@@ -814,7 +816,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
                "fill_reach_m": float(3.0 * (max(sigma_m) if fill_m is None else np.max(fill_m)) if fill_reach_m is None
                                      else fill_reach_m),
                "method": "main/side band, matched cells, dispersive-only unwrapping "
-                         "(ISCE3 main_diff_ms_band estimator, re-ordered)",
+                         "(ISCE3 main_diff_ms_band estimator, in the order of Rosen et al. 2010)",
                "main_band_removed": "per pixel" if "model" in cells_a else "per cell",
                **({"phase_model": cells_a.attrs["phase_model"]} if "model" in cells_a else {}),
                "convention": "screen is the ionospheric phase at f_A in the "
