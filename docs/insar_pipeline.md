@@ -153,7 +153,8 @@ ionosphere at \(f_A\). What differs between estimators is how the two bands are 
 
     The unwrapping low-passes \(e^{ir}\), fills gaps with wider Gaussians and runs SNAPHU twice: over the whole grid,
     and over the data's reach alone, a couple of kilometres past the cells. Each connected piece of the reach takes the
-    whole-grid solution's integer, so the fill of a large gap cannot cut across connected data.
+    whole-grid solution's integer, so the fill of a large gap cannot cut across connected data. With `fast=True` SNAPHU
+    works only in windows around the singularities of \(e^{ir}\) and the wrapped steps are added up everywhere else.
 
 - **Which cells.** Coherence above 0.2 in both bands, at least half the pixels valid, and more than 2 km from the trace.
 - **The filter.** ISCE3's ionosphere low-pass filter (`IonosphereFilter.low_pass_filter`), ported in metres: a

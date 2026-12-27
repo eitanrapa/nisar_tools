@@ -55,6 +55,8 @@ import numpy as np
 import xarray as xr
 from scipy import ndimage
 
+from . import _fast_screen
+
 GSLC_GRID = "science/LSAR/GSLC/grids/frequency{f}"
 
 
@@ -394,42 +396,51 @@ def dispersive_residual(cells_a, cells_b, phase_a=None):
     return phi_a, r
 
 
-def _nan_gauss(values, valid, sigma):
-    num = ndimage.gaussian_filter(np.where(valid, values, 0.0), sigma, mode="nearest")
-    den = ndimage.gaussian_filter(valid.astype(float), sigma, mode="nearest")
+def _nan_gauss(values, valid, sigma, nd=ndimage):
+    num = nd.gaussian_filter(np.where(valid, values, 0.0), sigma, mode="nearest")
+    den = nd.gaussian_filter(valid.astype(float), sigma, mode="nearest")
     return num, den
 
 
-def _lowpass_filled(r, valid, sigma):
+def _lowpass_filled(r, valid, sigma, nd=ndimage):
     """The phase of `exp(i r)` low-passed (NaN-aware Gaussian of `sigma` cells, gaps filled by
     ones twice as wide, and so on), and the first Gaussian's reach (`den >= 1e-3`: ~2 km past a
     data edge at 240 m cells and sigma 3)."""
     z = np.where(valid, np.exp(1j * np.where(valid, r, 0.0)), 0.0)
-    re, den = _nan_gauss(z.real, valid, sigma)
-    im, _ = _nan_gauss(z.imag, valid, sigma)
+    re, den = _nan_gauss(z.real, valid, sigma, nd)
+    im, _ = _nan_gauss(z.imag, valid, sigma, nd)
     reach = den >= 1e-3
     s = sigma
     while (den < 1e-3).any() and s < 4 * max(r.shape):
         s *= 2.0
-        re2, den2 = _nan_gauss(z.real, valid, s)
-        im2, _ = _nan_gauss(z.imag, valid, s)
+        re2, den2 = _nan_gauss(z.real, valid, s, nd)
+        im2, _ = _nan_gauss(z.imag, valid, s, nd)
         gap = den < 1e-3
         re, im, den = np.where(gap, re2, re), np.where(gap, im2, im), np.where(gap, den2, den)
     return np.angle(re + 1j * im), reach
 
 
-def _unwrap_guide(phase, reach, valid):
-    """SNAPHU on the low-passed `phase`: over the whole grid, then over `reach` alone, each piece
-    of the reach holding `valid` cells shifted onto the whole-grid solution by its most common
-    whole-cycle difference there. Outside the reach, the whole-grid solution."""
+def _snaphu_smooth(phase, mask=None):
+    """SNAPHU on a smooth `phase` (radians), over the cells of `mask` (default all)."""
     import snaphu
 
-    smooth = np.exp(1j * phase).astype(np.complex64)
-    corr = np.full(phase.shape, 0.95, np.float32)
-    unw = np.asarray(snaphu.unwrap(smooth, corr, nlooks=50.0, cost="smooth", init="mcf")[0], float)
+    unw, _ = snaphu.unwrap(np.exp(1j * phase).astype(np.complex64), np.full(phase.shape, 0.95, np.float32),
+                           nlooks=50.0, cost="smooth", init="mcf", mask=mask)
+    return np.asarray(unw, float)
+
+
+def _unwrap_guide(phase, reach, valid, fast=False):
+    """SNAPHU on the low-passed `phase`: over the whole grid, then over `reach` alone, each piece
+    of the reach holding `valid` cells shifted onto the whole-grid solution by its most common
+    whole-cycle difference there. Outside the reach, the whole-grid solution. `fast`: SNAPHU only
+    where the phase's steps need it (`_fast_screen.unwrap_smooth`)."""
+    def unwrap(mask=None):
+        return _fast_screen.unwrap_smooth(phase, _snaphu_smooth, mask) if fast else _snaphu_smooth(phase, mask)
+
+    unw = unwrap()
     if reach.all():
         return unw
-    local = np.asarray(snaphu.unwrap(smooth, corr, nlooks=50.0, cost="smooth", init="mcf", mask=reach)[0], float)
+    local = unwrap(reach)
     lab, n = ndimage.label(reach)
     out = unw.copy()
     moved = 0
@@ -449,7 +460,7 @@ def _unwrap_guide(phase, reach, valid):
     return out
 
 
-def unwrap_smooth_phase(r, valid, sigma=3.0, coherence=None):
+def unwrap_smooth_phase(r, valid, sigma=3.0, coherence=None, fast=False):
     """Unwrap a wrapped field that is smooth at the scale `sigma` (cells), through gaps.
 
     The complex field `exp(i r)` is low-passed (NaN-aware Gaussian; gaps filled by wider
@@ -465,10 +476,14 @@ def unwrap_smooth_phase(r, valid, sigma=3.0, coherence=None):
     Gaussian's reach alone, which holds no such singularity, and each piece of the reach takes the
     whole-grid solution's integer: pieces further apart than the reach are still tied through the
     fill, but within a piece the fill cannot cut. Without a singularity the two runs agree.
+
+    `fast`: both runs only where SNAPHU has something to decide, in windows around the singularities
+    (`_fast_screen.unwrap_smooth`), and the Gaussians through Fourier transforms. The same whole
+    cycles; on 12 million cells under a minute instead of a quarter of an hour.
     """
     valid = valid & np.isfinite(r)
-    lp, reach = _lowpass_filled(r, valid, sigma)
-    unw = _unwrap_guide(lp, reach, valid)
+    lp, reach = _lowpass_filled(r, valid, sigma, _fast_screen if fast else ndimage)
+    unw = _unwrap_guide(lp, reach, valid, fast=fast)
     out = np.where(valid, unw + wrap(r - unw), np.nan)
     return out, unw
 
@@ -486,14 +501,18 @@ def _remove_singletons(valid):
     return keep[lab]
 
 
-def _guide(x, sigma):
-    """`nanmedian 3x3` then a NaN-aware Gaussian (`median_gaussian`)."""
-    from scipy.ndimage import generic_filter
+def _nanmedian3(x, nd=ndimage):
+    if nd is not ndimage:
+        return nd.nanmedian3(x)
+    return ndimage.generic_filter(x, np.nanmedian, size=3, mode="constant", cval=np.nan)
 
-    med = generic_filter(x, np.nanmedian, size=3, mode="constant", cval=np.nan)
+
+def _guide(x, sigma, nd=ndimage):
+    """`nanmedian 3x3` then a NaN-aware Gaussian (`median_gaussian`)."""
+    med = _nanmedian3(x, nd)
     ok = np.isfinite(med)
-    num = ndimage.gaussian_filter(np.where(ok, med, 0.0), sigma)
-    den = ndimage.gaussian_filter(ok.astype(float), sigma)
+    num = nd.gaussian_filter(np.where(ok, med, 0.0), sigma)
+    den = nd.gaussian_filter(ok.astype(float), sigma)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(den > 1e-6, num / den, np.nan)
 
@@ -506,15 +525,13 @@ def _fill_nearest(a):
     return a[tuple(idx)]
 
 
-def _plane_guide(x, sigma):
+def _plane_guide(x, sigma, nd=ndimage):
     """`_guide` with a local plane in place of the Gaussian mean: nanmedian 3 x 3, then `_plane_fill`."""
-    from scipy.ndimage import generic_filter
-
-    med = generic_filter(x, np.nanmedian, size=3, mode="constant", cval=np.nan)
-    return _plane_fill(med, np.isfinite(med).astype(float), sigma)
+    med = _nanmedian3(x, nd)
+    return _plane_fill(med, np.isfinite(med).astype(float), sigma, nd=nd)
 
 
-def _plane_fill(data, weight, sigma, lever=False):
+def _plane_fill(data, weight, sigma, lever=False, nd=ndimage):
     """Local-plane estimate of `data` at every cell (first-order normalized convolution): at each cell, the plane
     through the cells with `weight` > 0, weighted by `weight` x a Gaussian of `sigma` cells (cut at 3 sigma).
     Exact for a linear field, at a one-sided edge and across a gap too, where the zero-order (weighted-mean) guide lags
@@ -528,7 +545,7 @@ def _plane_fill(data, weight, sigma, lever=False):
     k = {p: g * t ** p for p in (0, 1, 2)}
 
     def corr(f, p, q):                    # sum_j g(dx) g(dy) dx^p dy^q f_j, dx = x_j - x_i in cells
-        return ndimage.correlate1d(ndimage.correlate1d(f, k[p], axis=1, mode="constant"), k[q], axis=0, mode="constant")
+        return nd.correlate1d(nd.correlate1d(f, k[p], axis=1, mode="constant"), k[q], axis=0, mode="constant")
 
     ok_in = np.isfinite(data) & np.isfinite(weight) & (weight > 0)
     w = np.where(ok_in, weight, 0.0)
@@ -548,13 +565,13 @@ def _plane_fill(data, weight, sigma, lever=False):
     return out
 
 
-def _plane_ladder(data, weight, sigmas, lever_band):
+def _plane_ladder(data, weight, sigmas, lever_band, nd=ndimage):
     """`_plane_fill` at each of `sigmas` (cells, ascending), each cell taking the narrowest plane whose data lie
     around it: rung i's weight is 1 where its data's centroid lies within `lever_band[0]` sigmas of the cell, 0 beyond
     `lever_band[1]`, linear between, the rest going to the wider rungs (the widest takes what is left)."""
     out = None
     for s in sorted(sigmas, reverse=True):
-        p, lev = _plane_fill(data, weight, s, lever=True)
+        p, lev = _plane_fill(data, weight, s, lever=True, nd=nd)
         if out is None:
             out = p
             continue
@@ -566,7 +583,7 @@ def _plane_ladder(data, weight, sigmas, lever_band):
 
 def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m=None,
                       truncate=(1.75, 1.49), outlier_threshold=3.5, mad_scale=1.4826, fill="guide", fill_m=None,
-                      fill_reach_m=None, fill_lever=(1.5, 3.0), order=0):
+                      fill_reach_m=None, fill_lever=(1.5, 3.0), order=0, fast=False):
     """ISCE3's `IonosphereFilter.low_pass_filter` (one iteration) on a map-cell grid.
 
     `fill`: how masked cells are filled before the final Gaussian. `"guide"` is ISCE3's (the guide, a zero-order
@@ -608,7 +625,12 @@ def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m
     beyond its reach) with the nearest valid sigma; the original valid values restored; the
     inverse-variance-weighted truncated Gaussian; ISCE3's output sigma
     `sqrt((sum K^2 W / sum K^2) / (sum K W / sum K)^2)`. Returns `(screen, sigma_out)`.
+
+    `fast`: the same filter with the median over whole arrays and long kernels through Fourier transforms
+    (`_fast_screen`). It agrees to rounding, unless a cell lies so close to the outlier threshold that the rounding
+    decides.
     """
+    nd = _fast_screen if fast else ndimage
     sx, sy = (s / float(cell) for s in sigma_m)
     sg = (max(sigma_m) if guide_m is None else float(guide_m)) / float(cell)
     sf = [sg] if fill_m is None else [float(f) / float(cell) for f in np.atleast_1d(fill_m)]
@@ -618,9 +640,9 @@ def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m
     V = _remove_singletons(np.isfinite(X))
     O = np.where(V, X, np.nan)
     S_O = np.where(V, S, np.nan)
-    G = _guide(X, sg)
+    G = _guide(X, sg, nd)
     if fill == "plane":                 # judge outliers against a plane: the zero-order guide lags a gradient at an
-        G_t = _plane_guide(X, sg)        # edge, and at low noise the lag itself would be flagged
+        G_t = _plane_guide(X, sg, nd)    # edge, and at low noise the lag itself would be flagged
     else:
         G_t = G
     R = X - G_t
@@ -633,13 +655,13 @@ def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m
             if out.any():
                 X = np.where(out, np.nan, X)
                 S = np.where(out, np.nan, S)
-                G = _guide(X, sg)
+                G = _guide(X, sg, nd)
     if fill == "plane":
         W_in = 1.0 / np.where(np.isfinite(S), S, np.inf) ** 2
         if len(sf) == 1:
-            P = _plane_fill(np.where(V, X, np.nan), W_in, sf[0])
+            P = _plane_fill(np.where(V, X, np.nan), W_in, sf[0], nd=nd)
         else:
-            P = _plane_ladder(np.where(V, X, np.nan), W_in, sf, fill_lever)
+            P = _plane_ladder(np.where(V, X, np.nan), W_in, sf, fill_lever, nd)
         if fill_reach_m is not None and V.any():
             P = np.where(ndimage.distance_transform_edt(~V) * float(cell) > float(fill_reach_m), np.nan, P)
         Y = _fill_nearest(np.where(np.isfinite(P), P, G))
@@ -658,14 +680,14 @@ def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m
     ky = np.exp(-0.5 * (np.arange(-ry, ry + 1) / sy) ** 2)
 
     def conv(a, kxx, kyy):
-        b = ndimage.convolve1d(a, kxx, axis=1, mode="nearest")
-        return ndimage.convolve1d(b, kyy, axis=0, mode="nearest")
+        b = nd.convolve1d(a, kxx, axis=1, mode="nearest")
+        return nd.convolve1d(b, kyy, axis=0, mode="nearest")
 
     YW = np.where(np.isfinite(Y), Y, 0.0) * W
     W = np.where(np.isfinite(Y), W, 0.0)
     norm = (kx.sum() * ky.sum()) ** 2 / ((kx * kx).sum() * (ky * ky).sum())
     if order == 1:
-        screen, var = _local_plane(np.where(np.isfinite(Y), Y, 0.0), W, kx, ky)
+        screen, var = _local_plane(np.where(np.isfinite(Y), Y, 0.0), W, kx, ky, nd)
         with np.errstate(invalid="ignore"):
             return screen, np.sqrt(var * norm)
     if order != 0:
@@ -679,7 +701,7 @@ def ionosphere_filter(data, sigma, mask, cell, sigma_m=(2000.0, 2600.0), guide_m
     return screen, sigma_out
 
 
-def _local_plane(Y, W, kx, ky):
+def _local_plane(Y, W, kx, ky, nd=ndimage):
     """The final Gaussian made first order: at each cell, the plane through `Y` weighted by `W` x the separable
     kernel `kx` x `ky` (centred, truncated), evaluated at the cell, a weighted Savitzky-Golay step. And its variance
     factor e0' M^-1 N M^-1 e0 (M the weighted moments, N the same with the squared kernel), which is ISCE3's
@@ -688,7 +710,7 @@ def _local_plane(Y, W, kx, ky):
     tx, ty = np.arange(-rx, rx + 1, dtype=float), np.arange(-ry, ry + 1, dtype=float)
 
     def corr(a, gx, gy):                  # sum_j g(dx) g(dy) a_j, dx = x_j - x_i in cells
-        return ndimage.correlate1d(ndimage.correlate1d(a, gx, axis=1, mode="constant"), gy, axis=0, mode="constant")
+        return nd.correlate1d(nd.correlate1d(a, gx, axis=1, mode="constant"), gy, axis=0, mode="constant")
 
     pq = ((0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2))
     m = {k: corr(W, kx * tx ** k[0], ky * ty ** k[1]) for k in pq}
@@ -700,7 +722,7 @@ def _local_plane(Y, W, kx, ky):
                          np.stack([d[0, 1], d[1, 1], d[0, 2]], -1)], -2)
 
     M, N = sym(m), sym(n)
-    ok = m[0, 0] > 0
+    ok = m[0, 0] > (0.0 if nd is ndimage else 1e-12 * m[0, 0].max())        # a Fourier transform leaves no exact zeros
     screen = np.full(W.shape, np.nan)
     var = np.full(W.shape, np.nan)
     if ok.any():
@@ -710,14 +732,14 @@ def _local_plane(Y, W, kx, ky):
     return screen, var
 
 
-def _smooth_plane(a, sigma, truncate=3.0):
+def _smooth_plane(a, sigma, truncate=3.0, nd=ndimage):
     """A Gaussian of `sigma` cells over the finite cells of `a`, first order (`_local_plane`, uniform weights): the
     plain Gaussian mean wherever the finite cells are symmetric about a cell, and no lag of a gradient at an edge.
     NaN stays NaN."""
     ok = np.isfinite(a)
     r = int(truncate * sigma + 0.5)
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
-    out, _ = _local_plane(np.where(ok, a, 0.0), ok.astype(float), k, k)
+    out, _ = _local_plane(np.where(ok, a, 0.0), ok.astype(float), k, k, nd)
     return np.where(ok, out, np.nan)
 
 
@@ -743,7 +765,8 @@ def fault_distance(cells, trace_x, trace_y):
 def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude=None,
                           min_coherence=0.2, min_pixels_fraction=0.5, sigma_m=(2000.0, 2600.0),
                           unwrap_sigma=3.0, resolution_a=(6.2, 5.3), resolution_b=(50.0, 5.3), fill="guide",
-                          fill_m=None, fill_reach_m=None, fill_lever=(1.5, 3.0), order=1, smooth_m=3000.0):
+                          fill_m=None, fill_reach_m=None, fill_lever=(1.5, 3.0), order=1, smooth_m=3000.0,
+                          fast=False):
     """The dispersive (ionospheric) phase at `f_A`, filtered, on the cells.
 
     `cells_a`/`cells_b` are `gslc_cells` of the same cells for the main (A) and side
@@ -771,6 +794,10 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     The defaults are the filter that came closest to an independent L/S cross-band ionosphere on NISAR's joint L+S
     passes (four pairs; the fine-scale error 11% below ISCE3's filter alone). The best last Gaussian was ~6 km on
     the dawn passes and 2-3 km on the dusk ones; widening the filter's own `sigma_m` instead did worse.
+
+    `fast=True` makes the same screen in a fraction of the time, for grids of millions of cells: SNAPHU works only
+    around the residual's few singularities (`unwrap_smooth_phase`) and long filters go through Fourier transforms
+    (`ionosphere_filter`).
     """
     f_a = float(cells_a.attrs["center_frequency"])
     f_b = float(cells_b.attrs["center_frequency"])
@@ -785,7 +812,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
         use &= np.asarray(valid, bool)
     if exclude is not None:
         use &= ~np.asarray(exclude, bool)
-    r_unw, _ = unwrap_smooth_phase(r, use, sigma=unwrap_sigma)
+    r_unw, _ = unwrap_smooth_phase(r, use, sigma=unwrap_sigma, fast=fast)
     d = r_unw / k
     # ISCE3's per-pixel sigma: each band's Cramer-Rao phase sigma through d = c_a phi_A - c_b phi_B,
     # with looks = independent resolution cells in the cell (GSLC pixels are interpolated)
@@ -796,10 +823,10 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     looks_b = np.maximum(nb * cell * cell / (resolution_b[0] * resolution_b[1]), 1.0)
     sig = np.hypot(c_a * phase_sigma(ga, looks_a), c_b * phase_sigma(gb, looks_b))
     screen, sig_out = ionosphere_filter(d, sig, use, cell, sigma_m=sigma_m, fill=fill, fill_m=fill_m,
-                                        fill_reach_m=fill_reach_m, fill_lever=fill_lever, order=order)
+                                        fill_reach_m=fill_reach_m, fill_lever=fill_lever, order=order, fast=fast)
     smooth_m = float(smooth_m or 0.0)
     if smooth_m > 0:
-        screen = _smooth_plane(screen, smooth_m / cell)
+        screen = _smooth_plane(screen, smooth_m / cell, nd=_fast_screen if fast else ndimage)
     dims = ("y", "x")
     return xr.Dataset(
         {"screen": (dims, screen), "sigma": (dims, sig_out),
@@ -810,7 +837,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
         coords={"y": cells_a.y, "x": cells_a.x},
         attrs={"f_a": f_a, "f_b": f_b, "dispersive_factor": k, "cell": cell,
                "sigma_m": tuple(sigma_m), "min_coherence": min_coherence, "fill": fill, "order": int(order),
-               "smooth_m": smooth_m,
+               "smooth_m": smooth_m, "fast": int(bool(fast)),
                "fill_m": (float(max(sigma_m)) if fill_m is None else float(fill_m) if np.ndim(fill_m) == 0
                           else tuple(float(f) for f in fill_m)),
                "fill_reach_m": float(3.0 * (max(sigma_m) if fill_m is None else np.max(fill_m)) if fill_reach_m is None

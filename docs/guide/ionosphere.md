@@ -118,6 +118,13 @@ corrected = UnwrappedStack(ds).persist(ws, "unwrapped_iono", ionosphere="split s
   (`smooth_m`), first order at the edges. Against an independent L/S cross-band ionosphere on NISAR's joint L+S passes
   this came out about 11% closer than ISCE3's filter alone (`order=0, smooth_m=None`). A wider last Gaussian (about
   6 km) suited the dawn passes, a narrower one (2-3 km) the dusk ones.
+- `split_spectrum_screen(..., fast=True)` makes the same screen much sooner on a long strip. The low-passed residual is
+  so smooth that its wrapped steps can simply be added up, except around a few singularities: only there, in windows,
+  does SNAPHU decide. Where that is not enough, SNAPHU unwraps the whole grid as usual. The long filters go through
+  Fourier transforms. On the 75 pairs of a 1,100 km strip (12 million cells of 240 m) a screen took about a minute
+  instead of 27, and every blank and every whole cycle was the one SNAPHU gives on the whole grid. The filters agree to
+  rounding; a cell that lies right on the outlier threshold can fall on its other side, which moves the screen around it
+  by about 0.01 mm.
 - The output is a dataset on the cells: `screen` (radians at band A's carrier), the filter's `sigma` (ISCE3's; the last
   Gaussian is not in it), the raw `dispersive`
   estimate, `mask`, `residual` and the cell coherences. Pixels beyond the outermost cell centres come out NaN in
