@@ -141,8 +141,8 @@ from nisar_tools import UnwrappedStack, ionosphere, split_spectrum as ss
 ref, sec = "data/<date 1 GSLC>.h5", "data/<date 2 GSLC>.h5"      # one grid, both sub-bands
 bounds = (unw.x.min(), unw.y.min(), unw.x.max(), unw.y.max())
 ref_m, sec_m = "matched/<date 1 GSLC>.h5", "matched/<date 2 GSLC>.h5"  # band A at band B's resolution
-cells_a = ss.gslc_cells(ref_m, sec_m, "A", cell=240.0, bounds=bounds, subswath_mask="near_range")
-cells_b = ss.gslc_cells(ref, sec, "B", cell=240.0, bounds=bounds, subswath_mask="near_range")
+cells_a = ss.gslc_cells(ref_m, sec_m, "A", cell=240.0, bounds=bounds, subswath_mask="range_edges")
+cells_b = ss.gslc_cells(ref, sec, "B", cell=240.0, bounds=bounds, subswath_mask="range_edges")
 
 # Band A's unwrapped phase on the same cells: this is where a fault-aware unwrapping enters.
 phase_a, weight = ss.cell_average(unw.ds["unw"].isel(pair=0).values, unw.x, unw.y, cells_a)
@@ -165,19 +165,25 @@ corrected = UnwrappedStack(ds).persist(ws, "unwrapped_iono", ionosphere="split s
   field as the full band's; `phase_a` still comes from the full band's unwrapping and only gives the whole cycles. Cells
   of the full band work too, with a warning. The uncertainties then count looks at each band's own resolution.
 - `gslc_cells` sums one band's `reference * conj(secondary)` over square map cells (240 m by default) that both bands'
-  grids share. `subswath_mask="near_range"` leaves out the partially focused samples next to the near-range swath edge,
-  which are finite but carry phase errors that would become a strip in the screen. `phase_model=` (band A's unwrapped
-  phase on a regular grid) takes the phase out of every pixel of both bands before the sums, so that steep fringes
-  inside a cell neither decorrelate it nor weight the two bands differently; `phase_a` is then optional.
+  grids share. `subswath_mask="range_edges"` leaves out the partially focused samples next to the two swath edges, which
+  are finite but carry phase errors that would become strips in the screen; the filter fills them from the good cells
+  beside them. They reach 7 km in at far range, and 6 km at near range with band A cut to band B's bandwidth. The full
+  band A needs 11 km there, which `gslc_cells` takes by itself. In twelve tests with a far edge made up inside the
+  swath, on eight NISAR pairs, leaving the far strip out cut the screen's rms error over the outer 7 km from 4.2 to 2.3
+  mm. Where the ionosphere bends sharply right at the edge the fill can be the worse of the two; `"near_range"` keeps
+  the far strip. `phase_model=` (band A's unwrapped phase on a regular grid) takes the phase out of every pixel of both
+  bands before the sums, so that steep fringes inside a cell neither decorrelate it nor weight the two bands
+  differently; `phase_a` is then optional.
 - `split_spectrum_screen` also requires coherence above `min_coherence` (0.2) in both bands and at least half of each
   cell's pixels valid. The filter is ISCE3's ionosphere low-pass (outlier rejection from a guide, gap filling,
   inverse-variance-weighted truncated Gaussian), sized in metres. `fill="plane"` fills gaps with a local plane instead
   of ISCE3's zero-order guide, which lags the gradient at a one-sided edge such as a coast along a fault; `fill_m` is
   the plane's width and `fill_reach_m` how far it may extrapolate. By default the filter's last step is a weighted
   local plane (`order=1`; ISCE3's is a weighted mean, `order=0`), and the screen then gets one more Gaussian of 3 km
-  (`smooth_m`), first order at the edges. Against an independent L/S cross-band ionosphere on NISAR's joint L+S passes
-  this came out about 11% closer than ISCE3's filter alone (`order=0, smooth_m=None`). A wider last Gaussian (about
-  6 km) suited the dawn passes, a narrower one (2-3 km) the dusk ones.
+  (`smooth_m`), first order at the edges. On cells made as above, against an independent L/S cross-band ionosphere on
+  four of NISAR's joint L+S passes, this came out about 7% closer than ISCE3's filter alone (`order=0, smooth_m=None`).
+  The best last Gaussian there was about 3 km for the dawn passes and 2 km for the dusk ones, and 3 km is within 2% of
+  the best for both. The full band A wants more at dawn (about 8 km), to hide the slopes' part.
 - `split_spectrum_screen(..., fast=True)` makes the same screen much sooner on a long strip. The low-passed residual is
   so smooth that its wrapped steps can simply be added up, except around a few singularities: only there, in windows,
   does SNAPHU decide. Where that is not enough, SNAPHU unwraps the whole grid as usual. The long filters go through

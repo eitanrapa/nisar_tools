@@ -304,6 +304,68 @@ def test_gslc_cells_near_range_drops_only_the_near_range_strip(tmp_path):
         ss.gslc_cells(a, b, "A", cell=240.0, subswath_mask="far_range")
 
 
+def _edge_pair(tmp_path, cut=(True, True), look=("Left", "Ascending")):
+    """A GSLC pair 23.5 km wide (40 m pixels, columns 6-593 of 600), partially focused over 6.5 km at its west edge
+    (columns 6-167), 10 km at its east edge (344-593) and 1.2 km in the middle (240-269, a datatake's start). The phase
+    is 0.7 rad, and 2.0 in the parts of the two edge strips that a band B wide image has wrong."""
+    rng = np.random.default_rng(0)
+    x = 20.0 + 40.0 * np.arange(600)                        # cells of 240 m: 6 columns, from column 0
+    y = 480.0 - 2.5 - 5.0 * np.arange(96)
+    g = rng.standard_normal((96, 600)) + 1j * rng.standard_normal((96, 600))
+    ph, m = np.full((96, 600), 0.7), np.ones((96, 600), np.uint8)
+    m[:, 6:168] = m[:, 240:270] = m[:, 344:594] = 0
+    m[:, :6] = m[:, 594:] = 255
+    ph[:, 6:157] = ph[:, 463:594] = 2.0                     # 6.0 km at far range, 5.2 km at near range
+    out = tmp_path / "a.h5", tmp_path / "b.h5"
+    for path, image, is_cut in zip(out, (g, g * np.exp(-1j * ph)), cut):
+        _write_gslc(path, x, y, image, "A", mask=m, look=look)
+        if is_cut:                                          # as geocode_rslc(match_bandwidth="B") labels it
+            with h5py.File(path, "r+") as f:
+                f["science/LSAR/GSLC/grids/frequencyA"].attrs["matched_bandwidth"] = np.bytes_("band A cut to band B")
+    return out
+
+
+def _columns(cells):
+    """How many of the pixel columns count, all rows alike."""
+    n = cells.n.values.sum(axis=1)
+    assert np.all(n == n[0]) and n[0] % 48 == 0
+    return int(n[0]) // 48
+
+
+def test_gslc_cells_range_edges_drops_both_strips(tmp_path):
+    """`subswath_mask="range_edges"` leaves out the partially focused pixels at both edges of the swath, not the ones of
+    a datatake's start, and none of the cells it keeps holds their phase error."""
+    a, b = _edge_pair(tmp_path)
+    near = ss.gslc_cells(a, b, "A", subswath_mask="near_range")
+    both = ss.gslc_cells(a, b, "A", subswath_mask="range_edges")
+    near_strip = 593 - 443 + 1                              # within 6 km of column 593, 23740 m: from 17740 m on
+    assert _columns(near) == 588 - near_strip and _columns(both) == 588 - near_strip - 162
+    assert _columns(ss.gslc_cells(a, b, "A", subswath_mask=True)) == 588 - 250 - 162 - 30
+    assert both.attrs["subswath_mask"] == "range_edges" and both.attrs["near_range_side"] == "east"
+    assert both.attrs["near_range_m"] == 6000.0 and both.attrs["far_range_m"] == 7000.0
+    assert near.attrs["subswath_mask"] == "near_range" and "far_range_m" not in near.attrs
+    used = both.n.values > 0
+    np.testing.assert_allclose(np.angle(both.ifg.values[used]), 0.7, atol=1e-5)
+    assert np.any(np.angle(near.ifg.values[near.n.values > 0]) > 1.9)        # the far strip is still in this one
+    # each strip is measured from the swath's own edge, wherever the bounds end
+    part = ss.gslc_cells(a, b, "A", bounds=(4800.0, 0.0, 19200.0, 480.0), subswath_mask="range_edges")
+    assert part.x.values[0] == 4920.0 and part.x.values[-1] == 19080.0              # columns 120-479
+    np.testing.assert_array_equal(part.n.values, both.sel(x=part.x).n.values)
+    narrow = ss.gslc_cells(a, b, "A", subswath_mask="range_edges", near_range_m=4000.0, far_range_m=3000.0)
+    assert _columns(narrow) == 588 - (593 - 493 + 1) - (81 - 6 + 1)
+
+
+def test_gslc_cells_near_range_strip_is_shorter_for_a_cut_band(tmp_path):
+    """The default near-range width is 6 km only where both images of the pair were cut to band B's bandwidth."""
+    for cut, width in (((True, True), 6000.0), ((True, False), 11000.0), ((False, False), 11000.0)):
+        c = ss.gslc_cells(*_edge_pair(tmp_path, cut), "A", subswath_mask="near_range")
+        assert c.attrs["near_range_m"] == width
+        assert _columns(c) == 588 - (151 if width == 6000.0 else 250)
+    # near range in the west: 11 km there take the 6.5 km strip and the start's 30 columns, and 7 of the east's 10 km go
+    c = ss.gslc_cells(*_edge_pair(tmp_path, (False, False), ("Left", "Descending")), "A", subswath_mask="range_edges")
+    assert c.attrs["near_range_side"] == "west" and _columns(c) == 588 - 162 - 30 - (593 - 418 + 1)
+
+
 def test_plane_fill_follows_a_gradient_to_a_one_sided_edge():
     """Data on one side only, then a gap (a coast along a fault plus an excluded zone): ISCE3's fill, a zero-order
     mean, lags the gradient there; the local-plane fill does not."""

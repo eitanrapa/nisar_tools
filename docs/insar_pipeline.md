@@ -13,8 +13,8 @@ rupture in it, most of these steps reduce to the [Getting started](getting-start
    the rupture. A block that the cut isolates is tied by offsets, or given its own offset in the inversion.
 3. **The ionosphere.** Only the main band is unwrapped. The side band enters through a residual that contains no
    deformation, summed on the same map cells as the main band, so the screen does not copy the deformation.
-4. **Partial focus.** The main band is partially focused next to the near-range swath edge. Those samples are kept in
-   the data and left out only of the ionospheric estimate.
+4. **Partial focus.** The images are partially focused next to the swath's two edges. Those samples are kept in the
+   data and left out only of the ionospheric estimate.
 5. **Few masks.** Water only: no coherence mask, no outlier removal, no cycle repair near the fault, and no smoothing
    before the data are sampled for an inversion. Each of these removes or alters data exactly where the near-fault
    signal is.
@@ -131,9 +131,10 @@ with \(\phi_\mathrm{nd}\) everything non-dispersive (deformation, topography, tr
 ionosphere at \(f_A\). What differs between estimators is how the two bands are combined (`split_spectrum`).
 
 - **Cells.** Both bands' interferograms are summed over identical 240 m map cells, straight from the registered GSLCs
-  (`gslc_cells`). Pixels the product mask marks as partially focused are left out of the cells only in band A's
-  near-range strip, roughly the 10 km next to the near-range swath edge (`subswath_mask="near_range"`). The partially
-  focused start of a datatake is kept, since dropping it would make the screen extrapolate over tens of kilometres.
+  (`gslc_cells`). Pixels the product mask marks as partially focused are left out of the cells only next to the swath's
+  edges (`subswath_mask="range_edges"`): within 7 km of the far-range edge, and within 6 km of the near-range edge, or 11
+  km where band A keeps its full bandwidth. The partially focused start of a datatake is kept, since dropping it would
+  make the screen extrapolate over tens of kilometres.
   With `phase_model=`, the unwrapped band A is taken out of every pixel of both bands before the sums, scaled to each
   band's frequency, so that steep fringes inside a cell neither decorrelate it nor weight the two bands differently.
 - **Both bands at one resolution.** Band A's cells come from GSLCs whose band A was cut to band B's range spectrum
@@ -213,7 +214,7 @@ agree closely. The GUNW's `unwrappedPhase` is not corrected for the ionosphere: 
 | Pair | RSLCs coregistered in radar geometry; geometry plus one quadratic per frame fitted to dense offsets | the first date's ASF GSLC and a second-date GSLC geocoded onto its grid, with a registration field from the package's ROFF |
 | Posting | 80 m | 50 m (10 × 10 Gaussian looks on 5 m GSLC pixels) |
 | Frames | each processed separately | merged before forming, one unwrapping |
-| Partially focused samples | dropped (near-range strip, start of a datatake) | kept in the data; left out of the screen's cells only in band A's near-range strip |
+| Partially focused samples | dropped (near-range strip, start of a datatake) | kept in the data; left out of the screen's cells only next to the two swath edges |
 | Rupture | unwrapped across | ±200 m cut; an isolated block tied by offsets or the side band, and given its own offset |
 | Masks | water, validity, anomalies; coherence and component layers | water only |
 | Unwrapping | ISCE3, per frame | SNAPHU (smooth) on the Goldstein-filtered 50 m interferogram |

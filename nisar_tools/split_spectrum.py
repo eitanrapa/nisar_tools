@@ -68,6 +68,10 @@ from .matched_band import MATCH_TOLERANCE, warn_unmatched
 
 GSLC_GRID = "science/LSAR/GSLC/grids/frequency{f}"
 
+#: How far from the swath's edges `gslc_cells` leaves partially focused pixels out (m): at near range, there for a band
+#: cut with `match_bandwidth`, and at far range.
+NEAR_RANGE_M, NEAR_RANGE_CUT_M, FAR_RANGE_M = 11000.0, 6000.0, 7000.0
+
 
 def wrap(a):
     """Phase to `[-pi, pi)`."""
@@ -180,8 +184,8 @@ def _model_reader(model):
 
 
 def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", bounds=None,
-               strip_cells=8, subswath_mask=False, near_range_m=11000.0, near_range_side=None,
-               phase_model=None, model_frequency=None):
+               strip_cells=8, subswath_mask=False, near_range_m=None, near_range_side=None,
+               phase_model=None, model_frequency=None, far_range_m=FAR_RANGE_M):
     """One band's interferogram summed over map cells, from two GSLCs on one grid.
 
     `reference`/`secondary` are GSLC paths whose `frequency` grids coincide (a pair made
@@ -200,12 +204,15 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
 
     Pixels that are zero or non-finite in either date do not count, nor (`subswath_mask`)
     pixels the products' own `mask` layer marks partially focused (0) or outside the acquisition (255) in
-    either date. NISAR's band A can be partially focused over ~10 km at near range and band B over ~1 km:
-    finite there, and the split spectrum turns their phase error into a screen strip.
-    `subswath_mask="near_range"` drops the 255s, and the 0s only within `near_range_m` of each row's near-range
-    footprint edge: a datatake's partially focused start or end is kept, since dropping it would leave the screen
-    to be extrapolated across tens of km. `near_range_side` ("east"/"west") defaults to `near_range_side_of`
-    the reference.
+    either date. NISAR's images are partially focused at both edges of the swath, band A over ~10 km at near range
+    and ~6 km at far range, band B over ~1 and ~6.5 km: finite there, and the split spectrum turns their phase
+    errors into strips of false ionosphere. `subswath_mask="range_edges"` drops the 255s, and the 0s only within
+    `near_range_m` and `far_range_m` of each row's two footprint edges: a datatake's partially focused start or end
+    is kept, since dropping it would leave the screen to be extrapolated across tens of km. `"near_range"` drops the
+    near-range strip alone. `near_range_m` defaults to 11 km, or to 6 km where both GSLCs' band was cut with
+    `geocode_rslc(match_bandwidth=)`: the narrow band goes out in the middle of the pulse, so its phase is right from
+    there on although the mask still says 0. `near_range_side` ("east"/"west") defaults to `near_range_side_of` the
+    reference.
     """
     import h5py
 
@@ -245,13 +252,20 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
     with h5py.File(reference, "r") as h1, h5py.File(secondary, "r") as h2:
         R1, R2 = DirectChunkReader(h1[path]), DirectChunkReader(h2[path])
         masks = []
-        if subswath_mask not in (False, True, "near_range"):
-            raise ValueError(f"gslc_cells: subswath_mask must be False, True or 'near_range', not {subswath_mask!r}")
-        near = subswath_mask == "near_range"
-        if near:
+        if subswath_mask not in (False, True, "near_range", "range_edges"):
+            raise ValueError("gslc_cells: subswath_mask must be False, True, 'near_range' or 'range_edges', not "
+                             f"{subswath_mask!r}")
+        strips = {}                                      # map side of the swath -> width (m) of its strip
+        if subswath_mask in ("near_range", "range_edges"):
             near_range_side = near_range_side or near_range_side_of(reference)
             if near_range_side not in ("east", "west"):
                 raise ValueError(f"gslc_cells: near_range_side must be 'east' or 'west', not {near_range_side!r}")
+            if near_range_m is None:
+                cut = all("matched_bandwidth" in h[GSLC_GRID.format(f=frequency)].attrs for h in (h1, h2))
+                near_range_m = NEAR_RANGE_CUT_M if cut else NEAR_RANGE_M
+            strips[near_range_side] = float(near_range_m)
+            if subswath_mask == "range_edges":
+                strips["west" if near_range_side == "east" else "east"] = float(far_range_m)
         if subswath_mask:
             masks = [h[mpath] for h in (h1, h2) if mpath in h]
             if not masks:
@@ -264,12 +278,14 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
             g2 = np.asarray(R2[ys, xs], np.complex64)
             ok = np.isfinite(g1) & np.isfinite(g2) & (g1 != 0) & (g2 != 0)
             for M in masks:
-                if near:                                 # on to the grid's near-range end: the edge may lie past bounds
-                    ext = slice(xs.start, x.size) if near_range_side == "east" else slice(0, xs.stop)
+                if strips:                               # on to the grid's ends: the swath's edges may lie past bounds
+                    ext = slice(0 if "west" in strips else xs.start, x.size if "east" in strips else xs.stop)
                     mf = np.asarray(M[ys, ext])
                     cols = slice(xs.start - ext.start, xs.stop - ext.start)
                     m = mf[:, cols]
-                    strip = _near_range_strip(mf, x[ext], cols, near_range_side, near_range_m)
+                    strip = np.zeros(m.shape, bool)
+                    for side, width in strips.items():
+                        strip |= _edge_strip(mf, x[ext], cols, side, width)
                     ok &= (m != 255) & ((m != 0) | ~strip)
                 else:
                     m = np.asarray(M[ys, xs])
@@ -305,8 +321,9 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
         attrs={"frequency": frequency, "center_frequency": f_c, "cell": float(cell),
                "pixels_per_cell": kx * ky, "reference": str(reference),
                "secondary": str(secondary), "polarization": polarization,
-               "subswath_mask": subswath_mask if near else bool(subswath_mask),
-               **({"near_range_m": float(near_range_m), "near_range_side": near_range_side} if near else {}),
+               "subswath_mask": subswath_mask if strips else bool(subswath_mask),
+               **({"near_range_m": float(near_range_m), "near_range_side": near_range_side} if strips else {}),
+               **({"far_range_m": float(far_range_m)} if subswath_mask == "range_edges" else {}),
                **made,
                **model_attrs})
 
@@ -325,9 +342,9 @@ def near_range_side_of(path):
     return "east" if (look == "left") == (orbit == "ascending") else "west"
 
 
-def _near_range_strip(mask_rows, x, cols, side, width_m):
-    """`(rows, columns cols)` of `mask_rows` (columns at `x`, reaching the near-range end of the grid): within
-    `width_m` of each row's near-range footprint edge (`mask != 255`)."""
+def _edge_strip(mask_rows, x, cols, side, width_m):
+    """`(rows, columns cols)` of `mask_rows` (columns at `x`, reaching the grid's end on `side`): within `width_m` of
+    each row's footprint edge (`mask != 255`) on that side, "east" or "west"."""
     fp = mask_rows != 255
     has = fp.any(axis=1)
     if side == "east":
