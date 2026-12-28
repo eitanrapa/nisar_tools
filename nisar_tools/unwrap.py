@@ -1324,7 +1324,7 @@ def _template(igram_ds, npair, ny, nx):
     )
     # The sub-band's identity follows the phase all the way down, so a
     # dual-frequency correction on two unwrapped stacks needs no arguments.
-    for key in ("frequency", "center_frequency", "wavelength", "range_bandwidth"):
+    for key in ("frequency", "center_frequency", "wavelength", "range_bandwidth", "delay_at_ground"):
         if igram_ds.attrs.get(key) is not None:
             template.attrs[key] = igram_ds.attrs[key]
     # A screen removed from the wrapped phase is in the unwrapped phase's past too: a second one is refused.

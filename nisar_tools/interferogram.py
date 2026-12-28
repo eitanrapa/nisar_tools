@@ -217,7 +217,7 @@ class InterferogramStack(RasterStackMixin):
         # correction can read both carriers off the stacks instead of being told
         # them. Not in the persist hash: it is provenance, not a parameter, and
         # adding it would invalidate existing stores.
-        for key in ("frequency", "center_frequency", "wavelength", "range_bandwidth"):
+        for key in ("frequency", "center_frequency", "wavelength", "range_bandwidth", "delay_at_ground"):
             if stack.ds.attrs.get(key) is not None:
                 ds.attrs[key] = stack.ds.attrs[key]
         return cls(ds)

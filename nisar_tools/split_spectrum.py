@@ -63,6 +63,7 @@ import xarray as xr
 from scipy import ndimage
 
 from . import _fast_screen
+from .dry_delay import warn_mixed
 from .matched_band import MATCH_TOLERANCE, warn_unmatched
 
 GSLC_GRID = "science/LSAR/GSLC/grids/frequency{f}"
@@ -101,16 +102,19 @@ def _gslc_grid(path, frequency):
         return g["xCoordinates"][()], g["yCoordinates"][()], freq
 
 
-def _range_bandwidth(*paths, frequency):
-    """The narrowest `rangeBandwidth` (Hz) of the GSLCs' band `frequency`, None if one does not say."""
+def _how_made(*paths, frequency):
+    """What the screens want to know of the GSLCs' band `frequency`: the narrowest `range_bandwidth` (Hz), left out if
+    one does not say, and `delay_at_ground` where all were made with it."""
     import h5py
 
-    out = []
+    widths, ground = [], []
     for path in paths:
         with h5py.File(path, "r") as f:
             g = f[GSLC_GRID.format(f=frequency)]
-            out.append(float(g["rangeBandwidth"][()]) if "rangeBandwidth" in g else None)
-    return None if None in out else min(out)
+            widths.append(float(g["rangeBandwidth"][()]) if "rangeBandwidth" in g else None)
+            ground.append("dry_troposphere_delay" in g.attrs)
+    return {**({} if None in widths else {"range_bandwidth": min(widths)}),
+            **({"delay_at_ground": True} if all(ground) else {})}
 
 
 def cell_lattice(x, y, cell):
@@ -290,7 +294,7 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
     data = {"ifg": (("y", "x"), ifg), "p1": (("y", "x"), p1), "p2": (("y", "x"), p2),
             "n": (("y", "x"), n), "coherence": (("y", "x"), coh)}
     model_attrs = {}
-    width = _range_bandwidth(reference, secondary, frequency=frequency)
+    made = _how_made(reference, secondary, frequency=frequency)
     if msum is not None:
         with np.errstate(invalid="ignore", divide="ignore"):
             data["model"] = (("y", "x"), np.where(n > 0, msum / np.maximum(n, 1), np.nan))
@@ -303,7 +307,7 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
                "secondary": str(secondary), "polarization": polarization,
                "subswath_mask": subswath_mask if near else bool(subswath_mask),
                **({"near_range_m": float(near_range_m), "near_range_side": near_range_side} if near else {}),
-               **({} if width is None else {"range_bandwidth": width}),
+               **made,
                **model_attrs})
 
 
@@ -833,6 +837,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     k = dispersive_factor(f_a, f_b)
     width_a, width_b = cells_a.attrs.get("range_bandwidth"), cells_b.attrs.get("range_bandwidth")
     warn_unmatched(width_a, width_b)
+    warn_mixed(cells_a.attrs.get("delay_at_ground"), cells_b.attrs.get("delay_at_ground"))
     if resolution_a is None:
         same = width_a and width_b and max(width_a, width_b) / min(width_a, width_b) <= MATCH_TOLERANCE
         resolution_a = resolution_b if same else (6.2, 5.3)

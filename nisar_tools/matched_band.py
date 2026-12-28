@@ -13,10 +13,11 @@ With band A cut to band B's range spectrum both bands hold the same piece of gro
 falls out of their difference: on those two pairs 6 % and 1 % of the slopes' part was left. The interferogram that is
 corrected keeps the whole band A: the narrow one is for the screen only.
 
-Those numbers are from a processing that also corrects band B for the way ISCE3 takes out the troposphere's delay: pixel
-by pixel, each for the ground at its own range, which jumps between band B's 25 m pixels on slopes that face the radar.
-This package interpolates across those jumps. Geocoded with it, the first pair's screen lay 6.0 mm rms from the best one
-in forested mountains with the whole band A and 2.6 mm with the cut one (3.7 and 1.6 mm in forested hills).
+Both bands should be geocoded with `delay_at_ground=True` as well (`nisar_tools.dry_delay`): ISCE3 takes the
+troposphere's delay out pixel by pixel, each for the ground at its own range, which jumps between band B's 25 m pixels on
+slopes that face the radar. Geocoded with this package, the first pair's screen lay 5.9 mm rms from the best one in
+forested mountains with the whole band A, 2.6 mm with the cut one, and 0.3 mm with the delay moved to the ground too
+(0.3 mm in forested hills, after 3.7 and 1.6).
 
 `MatchedRSLC` is an RSLC whose band A is cut that way. `geocode_rslc(rslc, out, dem, match_bandwidth="B")` geocodes it,
 onto band B's posting, into a GSLC that both screens take (`nisar_tools.ionosphere.dual_frequency_screen(matched=)`,
@@ -148,7 +149,7 @@ class MatchedRSLC(RSLC):
         fine = self.source.radar_grid(band)
         self._matched_grid = replace(fine, range_pixel_spacing=fine.range_pixel_spacing * self.factor,
                                      width=fine.width // self.factor)
-        self.window = (matching_window(self.source, band, to) if window is None
+        self.window = (matching_window(getattr(self.source, "source", self.source), band, to) if window is None
                        else tuple(np.asarray(w, float) for w in window))
         self._images, self._lock = {}, threading.Lock()
 
@@ -222,6 +223,8 @@ class MatchedRSLC(RSLC):
 
         with ThreadPoolExecutor(self.workers or os.cpu_count() or 1) as pool:
             list(pool.map(lines, range(0, n, step)))
+        if hasattr(self.source, "forget"):                  # a `DelayedRSLC`: band A's delays are not needed any more
+            self.source.forget(self.band)
         return out
 
     def close(self):

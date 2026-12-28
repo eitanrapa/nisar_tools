@@ -27,7 +27,7 @@ The cure is to cut band A to band B's range spectrum, and to use that copy for t
 from nisar_tools import geocode_rslc
 from nisar_tools.l0b import range_report
 
-kwargs = dict(bounds=bounds, epsg=epsg, tec_file=tec)                         # the same for both files
+kwargs = dict(bounds=bounds, epsg=epsg, tec_file=tec, delay_at_ground=True)   # the same for both files
 geocode_rslc(rslc, "gslc/", dem, range_shift={"B": range_report(rslc)}, **kwargs)   # both bands, for the interferogram
 geocode_rslc(rslc, "gslc_matched/", dem, match_bandwidth="B", **kwargs)       # band A cut to band B, for the screen
 ```
@@ -42,12 +42,23 @@ Band B's [range offset](checking-rslcs.md) has to be corrected as well (`range_s
 sharp bands is an error they share. A metre that only one of them is off counts about 12 times on the same slopes, so the
 0.98 m of band B's calibration alone would put back as much as the cut removes.
 
+`delay_at_ground=True` takes care of the troposphere's delay. ISCE3 takes it out of an RSLC pixel by pixel, each for the
+ground at its own range, and band B's pixels lie 25 m apart: on slopes that face the radar it jumps from one pixel to the
+next, and geocoding would interpolate across the jumps
+([more](rslc-to-gslc.md#the-tropospheres-delay-on-steep-slopes)).
+
 Measured on one pair over northern California (track 143, frame 68, 2026-02-12 and 2026-03-08, orbits 190 m apart, 10 km
-low-pass) against the best screen there is for it: with band A as it is, the screen is 3.7 mm rms off in forested hills
-and 6.0 mm in forested mountains; with the cut, 1.6 and 2.6 mm. Most of what is left comes from the troposphere's delay.
-ISCE3 takes it out of an RSLC pixel by pixel, each for the ground at its own range, and band B's pixels lie 25 m apart: on
-slopes that face the radar it jumps from one pixel to the next, and geocoding interpolates across the jumps. This package
-does not correct that. In a processing that does, the cut left 6% and 1% of the slopes' part on two pairs.
+low-pass), as the rms difference from the screen of a separate processing that does all of this:
+
+| | Forested hills | Forested mountains |
+| --- | --- | --- |
+| Band A as it is | 3.7 mm | 5.9 mm |
+| Band A cut to band B | 1.6 mm | 2.6 mm |
+| Band A as it is, with `delay_at_ground=True` | 4.3 mm | 7.3 mm |
+| Band A cut to band B, with `delay_at_ground=True` | 0.3 mm | 0.3 mm |
+
+The two errors partly cancel, so `delay_at_ground=True` helps a screen only together with the cut. In the separate
+processing the cut left 6% and 1% of the slopes' part on two pairs.
 
 ## Dual-frequency correction from two unwrapped bands
 

@@ -157,6 +157,28 @@ displacement uses the full band.
 - The file is about an eighth of band A's. The cut adds about a minute for a frame, and the cut image takes 3 GB of
   memory per polarization.
 
+## The troposphere's delay on steep slopes
+
+ISCE3 allows for a dry delay of 2.3 m x exp(-height / 6000 m) / cos(incidence) while focusing, for each pixel with the
+height of the ground at the pixel's own range. On slopes that face the radar several ground points lie at one range, the
+one ISCE3 ends on jumps from pixel to pixel by up to hundreds of metres, and the phase with it, by 2.5 rad for every
+100 m. An image with such jumps cannot be interpolated. ASF's GSLCs carry the error, and so does `geocode_rslc` by
+default, which reproduces them.
+
+`geocode_rslc(..., delay_at_ground=True)` finds the ground point ISCE3 took for every pixel, puts its delay back,
+interpolates, and takes the delay out at each map pixel's own ground point. The formula has no weather in it: it is all
+but the same on every date and cancels in an interferogram, and the real troposphere still has to be corrected.
+
+- It matters in steep mountains: least for band A's phase, whose pixels are 3 m long, and most for an
+  [ionospheric screen](ionosphere.md#both-bands-at-one-resolution), which compares two bands of different pixel size.
+- `dem` must be the model the image was focused with, which for ASF's RSLCs is what `stage_nisar_dem` copies, and it must
+  cover the image.
+- Geocode every date and both bands the same way. `GSLC.delay_at_ground` tells which a GSLC is, and stacks and screens
+  warn where the two are mixed. An ASF GSLC has the delay taken out at the pixels.
+- With 8 threads it adds about 3 minutes to a frame's band A and 1.5 to its band B, and up to 4 GB of memory per band.
+
+`nisar_tools.dry_delay` has the details.
+
 ## Correcting an RSLC's own errors
 
 Two errors of delivered RSLCs are corrected where a band samples its RSLC, like a registration, with the flattening left

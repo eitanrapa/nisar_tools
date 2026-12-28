@@ -61,6 +61,7 @@ import xarray as xr
 from . import _kernels
 from ._base import match_pairs, plane_kernel
 from .geometry import SPEED_OF_LIGHT
+from .dry_delay import warn_mixed
 from .matched_band import warn_unmatched
 
 #: Default Gaussian sigma of the screen's low-pass, in metres. Resolved to
@@ -377,6 +378,7 @@ def dual_frequency_screen(
 
     own = stack.ds if matched is None else matched.ds
     warn_unmatched(own.attrs.get("range_bandwidth"), other.ds.attrs.get("range_bandwidth"), stacklevel=3)
+    warn_mixed(own.attrs.get("delay_at_ground"), other.ds.attrs.get("delay_at_ground"), stacklevel=3)
     if matched is None:
         smooth_self = _lowpass(_gated(stack.ds, min_coherence, "first"), sigma_self)
     else:

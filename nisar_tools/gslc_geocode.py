@@ -50,6 +50,7 @@ from . import _gslc_metadata, gslc_product as gp, radar
 from ._geocode_kernels import interpolate_slc, radar_indices, truncate_mantissa
 from .corrections import compute_timing_corrections
 from .dem import DEMInterpolator
+from .dry_delay import DelayedRSLC, delay_at
 from .matched_band import MatchedRSLC, SampleScaled
 from .qa import BandOffset
 from .rslc import RSLC, geogrid_from_bounds, metadata_geogrid
@@ -469,7 +470,8 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
                  epsg=None, bounds=None, like=None, posting=None, snap=240.0,
                  orbit_file=None, tec_file=None, solid_earth_tides=True,
                  flatten=True, registration=None, range_shift=None, azimuth_shift=None,
-                 isce3_compatible="pixels", tec_azimuth=None, match_bandwidth=None, block_size=1024, workers=None,
+                 isce3_compatible="pixels", tec_azimuth=None, match_bandwidth=None,
+                 delay_at_ground=False, block_size=1024, workers=None,
                  granule_id=None, dem_description=None, overwrite=False, log=print):
     """Geocode an RSLC into a NISAR L2 GSLC HDF5 file. Returns the output path.
 
@@ -573,6 +575,18 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
         (in band A's lines and samples as always; it is converted), and
         never use its phase for the displacement. Given a directory, the
         output's name ends in `_AmatchedB`.
+    delay_at_ground : bool
+        ISCE3's focusing takes a dry troposphere delay out of every pixel, for
+        the ground at the pixel's own range. On slopes that face the radar
+        that ground jumps from one pixel to the next, and with it the phase:
+        up to radians, across which an image cannot be interpolated. True puts
+        the delay back at the pixels, interpolates, and takes it out at each
+        map pixel's own ground point (`nisar_tools.dry_delay`). It matters in
+        steep mountains, for the displacement and more for ionospheric
+        screens; elsewhere the phase is the same. `dem` must be the model the
+        image was focused with (NISAR's). Geocode all dates and both bands the
+        same way. With 8 threads it adds about 3 minutes to a frame's band A
+        and 1.5 to its band B.
     block_size : int
         Output block edge in pixels; rounded to a multiple of the 512 chunk.
     workers : int, optional
@@ -583,6 +597,11 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
     if own:
         rslc = RSLC(rslc)
     workers = workers or os.cpu_count() or 1
+    source = rslc                                              # the RSLC as it is on disk
+    if delay_at_ground:
+        if not flatten:
+            raise ValueError("delay_at_ground=True takes the delay out with the flattening phase: leave flatten=True")
+        rslc = DelayedRSLC(rslc, dem)
     if match_bandwidth is not None:
         band = list(frequencies)[0] if frequencies else "A"
         if (frequencies and len(list(frequencies)) > 1) or band == match_bandwidth:
@@ -592,7 +611,6 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
         log(f"frequency {band}: cut to band {match_bandwidth}'s range spectrum")
         rslc = MatchedRSLC(rslc, band, match_bandwidth, workers=workers)
     matched = rslc if isinstance(rslc, MatchedRSLC) else None
-    source = rslc if matched is None else matched.source       # the RSLC as it is on disk
     block_size = max(gp.CHUNK, (int(block_size) // gp.CHUNK) * gp.CHUNK)
 
     output = Path(output)
@@ -665,7 +683,8 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
                 registration=shifts,
                 range_shift=_range_shift_hook((range_shift or {}).get(freq), corrections[freq], rslc, freq,
                                               clamp=fix_pixels),
-                azimuth_shift=azimuth_shift, fix_metadata=fix_metadata, fix_pixels=fix_pixels))
+                azimuth_shift=azimuth_shift, fix_metadata=fix_metadata, fix_pixels=fix_pixels,
+                delay_at_ground=delay_at_ground))
         for (freq, pol), st in stats.items():
             st.write(f[f"{gp.PRODUCT}/grids/frequency{freq}/{pol}"])
 
@@ -686,6 +705,7 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
             azimuth_shift=None if azimuth_shift is None else _describe(azimuth_shift),
             isce3_compatible=isce3_compatible,
             **({} if matched is None else {"match_bandwidth": matched.to}),
+            **({"delay_at_ground": True} if delay_at_ground else {}),
             frequencies=dict(freq_pols), epsg=epsg, bounds=bounds,
             like=str(like) if like is not None else None, snap=snap,
             geo2rdr_threshold=1e-8, geo2rdr_maxiter=25, block_size=block_size,
@@ -704,6 +724,10 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
             group["rangeBandwidth"][()] = matched.range_bandwidth
             group["slantRangeSpacing"][()] = matched.radar_grid(matched.band).range_pixel_spacing
             group.attrs["matched_bandwidth"] = np.bytes_(matched.description)
+        if delay_at_ground:
+            for freq in freq_pols:
+                f[f"{gp.PRODUCT}/grids/frequency{freq}"].attrs["dry_troposphere_delay"] = np.bytes_(
+                    "taken out at each map pixel's own ground point (nisar_tools.dry_delay)")
     except BaseException:
         f.close()
         partial.unlink(missing_ok=True)
@@ -871,7 +895,7 @@ def _valid_samples(rslc, freq, fix_metadata, azimuth_shift=None):
 def _geocode_frequency(f, rslc, freq, pols, geogrid, grid, orbit, dem, corr,
                        flatten, block_size, workers, log, exception_bands,
                        registration=None, range_shift=None, azimuth_shift=None,
-                       fix_metadata=False, fix_pixels=False):
+                       fix_metadata=False, fix_pixels=False, delay_at_ground=False):
     root = f"{gp.PRODUCT}/grids/frequency{freq}"
     writers = {pol: gp.ChunkWriter(f[f"{root}/{pol}"]) for pol in pols}
     mask_writer = gp.ChunkWriter(f[f"{root}/mask"])
@@ -904,6 +928,9 @@ def _geocode_frequency(f, rslc, freq, pols, geogrid, grid, orbit, dem, corr,
             chip_rows=fix_metadata, clamp_corrections=fix_pixels)
         shape = (row1 - row0, col1 - col0)
         ok = np.isfinite(az)
+        if delay_at_ground and ok.any():         # out at the ground, what `DelayedRSLC` put back at the image's pixels
+            rng = rng.copy()
+            rng[ok] += delay_at(orbit, grid.sensing_time(az[ok]), lon[ok], lat[ok], h[ok])
         if ok.any():
             l0 = max(int(np.floor(np.nanmin(az))) - 5, 0)
             l1 = min(int(np.ceil(np.nanmax(az))) + 5, grid.length - 1)

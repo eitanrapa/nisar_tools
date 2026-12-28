@@ -138,7 +138,8 @@ ionosphere at \(f_A\). What differs between estimators is how the two bands are 
   band's frequency, so that steep fringes inside a cell neither decorrelate it nor weight the two bands differently.
 - **Both bands at one resolution.** Band A's cells come from GSLCs whose band A was cut to band B's range spectrum
   before geocoding (`geocode_rslc(match_bandwidth="B")`). With the full band, slopes leave a false ionosphere that grows
-  with the distance between the orbits ([Ionosphere](guide/ionosphere.md#both-bands-at-one-resolution)).
+  with the distance between the orbits ([Ionosphere](guide/ionosphere.md#both-bands-at-one-resolution)). In steep
+  mountains both bands also want `delay_at_ground=True`.
 - **Band A from the fault-aware unwrapping.** \(\phi_A\) is the unwrapped band-A phase on the cells, from the main region
   and tied blocks only: an untied island's arbitrary integer would shift its screen by 3.21 rad per cycle.
 - **The residual.** Band B is never unwrapped. It enters through

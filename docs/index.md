@@ -14,7 +14,7 @@ along a rupture, or an ionospheric screen that leaves the deformation alone.
   RSLC and GUNW granules lazily (`GSLC`, `RSLC`, `UnwrappedStack.from_gunw_files`).
 - **RSLC to GSLC.** `geocode_rslc` is a port of the ISCE3 GSLC workflow that writes the NISAR L2 GSLC layout, so its
   output reads like any granule from ASF. A `RegistrationField` geocodes a secondary onto a reference's grid at measured
-  offsets.
+  offsets, and `delay_at_ground=True` keeps the jumps of ISCE3's troposphere delay on steep slopes out of the phase.
 - **Interferograms.** NaN-aware multilooking on a lattice shared by all frames of a track, water and swath-edge masks,
   removal of regions the unwrapper cannot reach, and the Goldstein filter (`GSLCStack`, `InterferogramStack`).
 - **Unwrapping.** SNAPHU, one pair at a time and resumable, plus edge, outlier and ramp clean-up (`UnwrappedStack`).

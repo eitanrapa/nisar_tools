@@ -5,6 +5,8 @@ Backed by a lazy `xarray` Dataset with a single `slc` variable of dims
 produces a `nisar_tools.interferogram.InterferogramStack`.
 """
 
+import warnings
+
 import numpy as np
 import rioxarray  # noqa: F401
 import xarray as xr
@@ -119,6 +121,13 @@ class GSLCStack(RasterStackMixin):
         if carriers:
             ds.attrs["center_frequency"] = float(carriers.pop())
             ds.attrs["wavelength"] = SPEED_OF_LIGHT / ds.attrs["center_frequency"]
+        made = {g.delay_at_ground for g in gslcs}
+        if len(made) > 1:
+            warnings.warn("Only some of the GSLCs were geocoded with delay_at_ground=True: on slopes the pairs of the "
+                          "two kinds keep the error it removes. Geocode every date the same way "
+                          "(nisar_tools.dry_delay).", RuntimeWarning, stacklevel=2)
+        elif made == {True}:
+            ds.attrs["delay_at_ground"] = True
         # For the ionospheric screens, which want two bands of one range resolution; the narrowest
         # of a stack that mixes modes, since a pair is as sharp as its blunter image.
         widths = [g.range_bandwidth for g in gslcs if g.range_bandwidth is not None]
