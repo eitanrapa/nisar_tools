@@ -662,7 +662,7 @@ class UnwrappedStack(RasterStackMixin):
     def correct_ionosphere(self, other, *, frequency=None, other_frequency=None,
                            reference_frequency=None, scale=None,
                            min_coherence=None, remove_offset=True,
-                           time_tolerance=600.0, replace=False):
+                           time_tolerance=600.0, replace=False, matched=None):
         """Remove the dual-frequency ionospheric screen (lazy). Returns a new stack.
 
         `other` is the second sub-band of the same acquisitions (band B
@@ -684,6 +684,12 @@ class UnwrappedStack(RasterStackMixin):
         one to know about, since the raw estimate amplifies phase noise ~17x and
         the default low-pass is what makes the correction an improvement rather
         than a degradation.
+
+        `matched` is this band's interferogram at `other`'s range resolution
+        (from GSLCs made with `geocode_rslc(match_bandwidth="B")`), from which the
+        screen is then estimated: without it slopes leave a false ionosphere
+        that grows with the distance between the orbits
+        (`nisar_tools.matched_band`). This stack itself keeps its full resolution.
 
         `replace=True` overwrites an existing screen: a GUNW already carries
         NASA's, and silently replacing it would lose the provenance of whichever
@@ -718,7 +724,7 @@ class UnwrappedStack(RasterStackMixin):
             self, other, frequency=frequency, other_frequency=other_frequency,
             reference_frequency=reference_frequency, scale=scale,
             min_coherence=min_coherence, remove_offset=remove_offset,
-            time_tolerance=time_tolerance,
+            time_tolerance=time_tolerance, matched=matched,
         )
         provenance = dict(screen.attrs)
 
@@ -1318,7 +1324,7 @@ def _template(igram_ds, npair, ny, nx):
     )
     # The sub-band's identity follows the phase all the way down, so a
     # dual-frequency correction on two unwrapped stacks needs no arguments.
-    for key in ("frequency", "center_frequency", "wavelength"):
+    for key in ("frequency", "center_frequency", "wavelength", "range_bandwidth"):
         if igram_ds.attrs.get(key) is not None:
             template.attrs[key] = igram_ds.attrs[key]
     # A screen removed from the wrapped phase is in the unwrapped phase's past too: a second one is refused.

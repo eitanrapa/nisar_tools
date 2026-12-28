@@ -119,6 +119,11 @@ class GSLCStack(RasterStackMixin):
         if carriers:
             ds.attrs["center_frequency"] = float(carriers.pop())
             ds.attrs["wavelength"] = SPEED_OF_LIGHT / ds.attrs["center_frequency"]
+        # For the ionospheric screens, which want two bands of one range resolution; the narrowest
+        # of a stack that mixes modes, since a pair is as sharp as its blunter image.
+        widths = [g.range_bandwidth for g in gslcs if g.range_bandwidth is not None]
+        if widths:
+            ds.attrs["range_bandwidth"] = min(widths)
         return cls(ds)
 
     @classmethod

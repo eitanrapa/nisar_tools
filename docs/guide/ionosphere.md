@@ -10,7 +10,44 @@ non-dispersive phase and \(\phi_\mathrm{io}\) the ionospheric phase, both at ban
 \]
 
 where \(n_X\) is the band's unknown integer. The package has two estimators built on this. They differ in how the two
-phases are obtained, which matters most next to a rupture.
+phases are obtained, which matters most next to a rupture. Both want the two bands at one range resolution.
+
+## Both bands at one resolution
+
+Band A has 40 MHz of range bandwidth (20 in some modes) and samples of about 3 m, band B 5 MHz and 25 m. The equations
+above assume that both see the same ground, and on slopes they do not. Slopes that face the radar are bright and only a
+few band B samples long, so band B smears their echo over pixels that are flattened for another height. An error the
+bands have in common, such as an elevation model that is not where the echo comes from or an image a few metres off in
+range, then leaves different phases in the two, and the estimators multiply the difference by 12. The result is a false
+ionosphere that follows the relief and grows with the distance between the orbits.
+
+The cure is to cut band A to band B's range spectrum, and to use that copy for the screen only:
+
+```python
+from nisar_tools import geocode_rslc
+from nisar_tools.l0b import range_report
+
+kwargs = dict(bounds=bounds, epsg=epsg, tec_file=tec)                         # the same for both files
+geocode_rslc(rslc, "gslc/", dem, range_shift={"B": range_report(rslc)}, **kwargs)   # both bands, for the interferogram
+geocode_rslc(rslc, "gslc_matched/", dem, match_bandwidth="B", **kwargs)       # band A cut to band B, for the screen
+```
+
+The second file is an ordinary GSLC whose `frequencyA` has band A's carrier, band B's bandwidth and band B's posting.
+The cut has to be made on the radar grid: once an image is flattened pixel by pixel, rough ground has spread its spectrum
+over the whole band, and filtering the map no longer helps. So it needs the RSLCs; ASF's GSLCs cannot be matched
+afterwards, and with them both estimators warn that the bands differ. On gentle ground the difference is small.
+`nisar_tools.matched_band` has the details.
+
+Band B's [range offset](checking-rslcs.md) has to be corrected as well (`range_shift`): what cancels between two equally
+sharp bands is an error they share. A metre that only one of them is off counts about 12 times on the same slopes, so the
+0.98 m of band B's calibration alone would put back as much as the cut removes.
+
+Measured on one pair over northern California (track 143, frame 68, 2026-02-12 and 2026-03-08, orbits 190 m apart, 10 km
+low-pass) against the best screen there is for it: with band A as it is, the screen is 3.7 mm rms off in forested hills
+and 6.0 mm in forested mountains; with the cut, 1.6 and 2.6 mm. Most of what is left comes from the troposphere's delay.
+ISCE3 takes it out of an RSLC pixel by pixel, each for the ground at its own range, and band B's pixels lie 25 m apart: on
+slopes that face the radar it jumps from one pixel to the next, and geocoding interpolates across the jumps. This package
+does not correct that. In a processing that does, the cut left 6% and 1% of the slopes' part on two pairs.
 
 ## Dual-frequency correction from two unwrapped bands
 
@@ -26,6 +63,14 @@ for band, looks in (("A", 16), ("B", 2)):        # 80 m in x for both bands
     unw[band] = stack.form_interferograms(looks=looks).unwrap(ws, name=f"unw_{band}")
 
 corrected = unw["A"].correct_ionosphere(unw["B"])  # subtracts the screen, keeps it as phase_screen
+```
+
+`matched=` makes the screen from band A at [band B's resolution](#both-bands-at-one-resolution). It takes the wrapped
+interferogram, since the whole cycles come from `unw["A"]`, and the phase that is corrected keeps its full resolution:
+
+```python
+narrow = GSLCStack.from_gslcs([GSLC(p, frequency="A") for p in matched_paths], bbox=bbox).form_interferograms(looks=2)
+corrected = unw["A"].correct_ionosphere(unw["B"], matched=narrow)
 ```
 
 The result is band A's non-dispersive phase, still at band A's wavelength, so `to_los` needs no adjustment; the screen
@@ -84,7 +129,8 @@ from nisar_tools import UnwrappedStack, ionosphere, split_spectrum as ss
 
 ref, sec = "data/<date 1 GSLC>.h5", "data/<date 2 GSLC>.h5"      # one grid, both sub-bands
 bounds = (unw.x.min(), unw.y.min(), unw.x.max(), unw.y.max())
-cells_a = ss.gslc_cells(ref, sec, "A", cell=240.0, bounds=bounds, subswath_mask="near_range")
+ref_m, sec_m = "matched/<date 1 GSLC>.h5", "matched/<date 2 GSLC>.h5"  # band A at band B's resolution
+cells_a = ss.gslc_cells(ref_m, sec_m, "A", cell=240.0, bounds=bounds, subswath_mask="near_range")
 cells_b = ss.gslc_cells(ref, sec, "B", cell=240.0, bounds=bounds, subswath_mask="near_range")
 
 # Band A's unwrapped phase on the same cells: this is where a fault-aware unwrapping enters.
@@ -104,6 +150,9 @@ ds["unw"] = (unw.ds["unw"] - screen).astype("float32")
 corrected = UnwrappedStack(ds).persist(ws, "unwrapped_iono", ionosphere="split spectrum")
 ```
 
+- `cells_a` comes from GSLCs made with [`match_bandwidth="B"`](#both-bands-at-one-resolution), registered with the same
+  field as the full band's; `phase_a` still comes from the full band's unwrapping and only gives the whole cycles. Cells
+  of the full band work too, with a warning. The uncertainties then count looks at each band's own resolution.
 - `gslc_cells` sums one band's `reference * conj(secondary)` over square map cells (240 m by default) that both bands'
   grids share. `subswath_mask="near_range"` leaves out the partially focused samples next to the near-range swath edge,
   which are finite but carry phase errors that would become a strip in the screen. `phase_model=` (band A's unwrapped

@@ -34,6 +34,12 @@ chosen is where the estimate is applied:
   long-wavelength anyway) and applied to a finer one; it is interpolated onto
   whatever grid it is handed.
 
+The two bands should have one range resolution. They do not in NISAR's modes (40
+or 20 MHz against 5), and on slopes the difference turns into a false ionosphere
+that grows with the distance between the orbits: see `nisar_tools.matched_band`,
+and the `matched` argument of `dual_frequency_screen`, which takes band A cut to
+band B's range spectrum for the screen while the full band is corrected.
+
 Smoothing is not optional. With independent phase noise `sigma` in each
 band the raw screen carries `hypot(12.12, 11.61) = 16.8 * sigma`, so an
 unsmoothed correction makes the data worse. Hence `scale`, which
@@ -55,6 +61,7 @@ import xarray as xr
 from . import _kernels
 from ._base import match_pairs, plane_kernel
 from .geometry import SPEED_OF_LIGHT
+from .matched_band import warn_unmatched
 
 #: Default Gaussian sigma of the screen's low-pass, in metres. Resolved to
 #: pixels against the grid it is estimated on, so the same default means the
@@ -283,7 +290,7 @@ def _gated(stack_ds, min_coherence, role):
 def dual_frequency_screen(
     stack, other, *, frequency=None, other_frequency=None,
     reference_frequency=None, scale=None, min_coherence=None,
-    remove_offset=True, time_tolerance=600.0,
+    remove_offset=True, time_tolerance=600.0, matched=None,
 ):
     """Ionospheric phase screen from two unwrapped sub-band stacks.
 
@@ -328,6 +335,15 @@ def dual_frequency_screen(
     corrected phase as a large constant. The shape, which is all a differential
     interferogram can measure, is untouched.
 
+    `matched` is `stack`'s band at `other`'s range resolution: the same pairs from
+    GSLCs made with `geocode_rslc(match_bandwidth="B")`, an
+    `nisar_tools.interferogram.InterferogramStack` (or an unwrapped stack), on any
+    grid over the same ground. The screen is then made from its phase in place of
+    `stack`'s, with `stack`'s whole cycles, so it needs no unwrapping of its own:
+    `stack`'s phase is laid on its grid and the wrapped difference added. Without it
+    a warning says that bands of different resolution leave a false ionosphere on
+    slopes (`nisar_tools.matched_band`). Multilook it as you do band B.
+
     Returns a lazy `(pair, y, x)` DataArray named `phase_screen` whose attrs
     record the provenance the two `correct_ionosphere` methods fold into their
     persist hashes.
@@ -359,7 +375,13 @@ def dual_frequency_screen(
     sigma_other = axis_sigmas(other_ds["unw"], ground)
     _warn_if_undersmoothed(ground, stack.ds["unw"], other_ds["unw"])
 
-    smooth_self = _lowpass(_gated(stack.ds, min_coherence, "first"), sigma_self)
+    own = stack.ds if matched is None else matched.ds
+    warn_unmatched(own.attrs.get("range_bandwidth"), other.ds.attrs.get("range_bandwidth"), stacklevel=3)
+    if matched is None:
+        smooth_self = _lowpass(_gated(stack.ds, min_coherence, "first"), sigma_self)
+    else:
+        phase = _matched_phase(stack, matched, f_self, min_coherence, time_tolerance)
+        smooth_self = interp_to_grid(_lowpass(phase, axis_sigmas(phase, ground)), y, x)
     smooth_other = _lowpass(_gated(other_ds, min_coherence, "second"), sigma_other)
     smooth_other = interp_to_grid(
         smooth_other.drop_vars(["ref_time", "sec_time"], errors="ignore"), y, x
@@ -377,7 +399,39 @@ def dual_frequency_screen(
         f_self, f_other, f_ref, a_self, a_other, ground, sigma_self, sigma_other,
         min_coherence, remove_offset,
     )
+    if matched is not None:          # absent otherwise: it goes into the persist hash of existing stores
+        screen.attrs["matched_bandwidth"] = float(matched.ds.attrs.get("range_bandwidth") or 0.0)
     return screen
+
+
+def _matched_phase(stack, matched, f_self, min_coherence, time_tolerance):
+    """The phase of `matched` with `stack`'s whole cycles, on `matched`'s grid (lazy)."""
+    if int(stack.epsg) != int(matched.epsg):
+        raise ValueError(f"The matched stack is in EPSG:{matched.epsg}, the stack to correct in EPSG:{stack.epsg}.")
+    if not math.isclose(_carrier(matched, None, "matched"), f_self, rel_tol=1e-9):
+        raise ValueError(
+            f"The matched stack's centre frequency is {_carrier(matched, None, 'matched'):.6g} Hz, not this stack's "
+            f"({f_self:.6g} Hz): it has to be the same band, cut to the other one's range resolution.")
+    order = match_pairs(stack.ds, matched.ds, time_tolerance, action="use the matched band")
+    ds = matched.ds.isel(pair=order)
+    y, x = np.asarray(ds["y"].values), np.asarray(ds["x"].values)
+    if "unw" in ds:
+        own = ds["unw"]
+    else:
+        own = xr.apply_ufunc(np.angle, ds["igram"], dask="parallelized", output_dtypes=[np.float32])
+    if min_coherence is not None:
+        if "coherence" not in ds:
+            raise ValueError("min_coherence needs a coherence layer, and the matched stack has none.")
+        own = own.where(ds["coherence"] >= float(min_coherence))
+    times = ["ref_time", "sec_time"]
+    own = own.drop_vars(times, errors="ignore").assign_coords(pair=stack.ds["pair"].values, y=y, x=x)
+    base = interp_to_grid(_gated(stack.ds, min_coherence, "first").drop_vars(times, errors="ignore"), y, x)
+    step = own - base
+    # Whole cycles about the pair's own mean difference: `stack` may have had a constant taken off (a reference
+    # pixel), which would otherwise put the difference on the edge of a cycle.
+    turn = xr.apply_ufunc(lambda v: np.exp(1j * v), step, dask="parallelized", output_dtypes=[np.complex64])
+    mean = xr.apply_ufunc(np.angle, turn.mean(("y", "x"), skipna=True), dask="parallelized", output_dtypes=[np.float32])
+    return (own - 2.0 * np.pi * np.round((step - mean) / (2.0 * np.pi))).astype(np.float32)
 
 
 def _plane_median(field):

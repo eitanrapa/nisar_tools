@@ -19,7 +19,8 @@ along a rupture, or an ionospheric screen that leaves the deformation alone.
   removal of regions the unwrapper cannot reach, and the Goldstein filter (`GSLCStack`, `InterferogramStack`).
 - **Unwrapping.** SNAPHU, one pair at a time and resumable, plus edge, outlier and ramp clean-up (`UnwrappedStack`).
 - **Ionosphere.** A dual-frequency correction from two unwrapped sub-bands (`ionosphere`), and a split-spectrum screen
-  built from the main band and a deformation-free side-band residual (`split_spectrum`).
+  built from the main band and a deformation-free side-band residual (`split_spectrum`). Both take the main band at the
+  side band's range resolution, which keeps slopes out of the screen (`matched_band`).
 - **Pixel offsets.** NISAR's ROFF from two RSLCs (a port of ISCE3's offsets workflow, `roff`), convertible to
   LOS-style stacks.
 - **Line of sight.** Displacement in metres with per-pixel look vectors from the products' own geometry cubes

@@ -136,6 +136,9 @@ ionosphere at \(f_A\). What differs between estimators is how the two bands are 
   focused start of a datatake is kept, since dropping it would make the screen extrapolate over tens of kilometres.
   With `phase_model=`, the unwrapped band A is taken out of every pixel of both bands before the sums, scaled to each
   band's frequency, so that steep fringes inside a cell neither decorrelate it nor weight the two bands differently.
+- **Both bands at one resolution.** Band A's cells come from GSLCs whose band A was cut to band B's range spectrum
+  before geocoding (`geocode_rslc(match_bandwidth="B")`). With the full band, slopes leave a false ionosphere that grows
+  with the distance between the orbits ([Ionosphere](guide/ionosphere.md#both-bands-at-one-resolution)).
 - **Band A from the fault-aware unwrapping.** \(\phi_A\) is the unwrapped band-A phase on the cells, from the main region
   and tied blocks only: an untied island's arbitrary integer would shift its screen by 3.21 rad per cycle.
 - **The residual.** Band B is never unwrapped. It enters through

@@ -50,6 +50,7 @@ from . import _gslc_metadata, gslc_product as gp, radar
 from ._geocode_kernels import interpolate_slc, radar_indices, truncate_mantissa
 from .corrections import compute_timing_corrections
 from .dem import DEMInterpolator
+from .matched_band import MatchedRSLC, SampleScaled
 from .qa import BandOffset
 from .rslc import RSLC, geogrid_from_bounds, metadata_geogrid
 
@@ -468,8 +469,8 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
                  epsg=None, bounds=None, like=None, posting=None, snap=240.0,
                  orbit_file=None, tec_file=None, solid_earth_tides=True,
                  flatten=True, registration=None, range_shift=None, azimuth_shift=None,
-                 isce3_compatible="pixels", tec_azimuth=None, block_size=1024, workers=None, granule_id=None,
-                 dem_description=None, overwrite=False, log=print):
+                 isce3_compatible="pixels", tec_azimuth=None, match_bandwidth=None, block_size=1024, workers=None,
+                 granule_id=None, dem_description=None, overwrite=False, log=print):
     """Geocode an RSLC into a NISAR L2 GSLC HDF5 file. Returns the output path.
 
     Parameters
@@ -562,6 +563,16 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
         The azimuth ionospheric model when a `tec_file` is given
         (`nisar_tools.corrections`). None: "aperture" with
         `isce3_compatible=False`, else "isce3" (ASF's pixels).
+    match_bandwidth : str, optional
+        `"B"`: geocode band A alone, cut to band B's range spectrum first and
+        on band B's posting (`nisar_tools.matched_band`), for an ionospheric
+        screen. Of two bands with different range resolution a split spectrum
+        makes false ionosphere on slopes; of matched ones it does not. Make
+        this file beside the ordinary GSLC of each date, with the same
+        `like=`, `tec_file`, `azimuth_shift` and band A's own `registration`
+        (in band A's lines and samples as always; it is converted), and
+        never use its phase for the displacement. Given a directory, the
+        output's name ends in `_AmatchedB`.
     block_size : int
         Output block edge in pixels; rounded to a multiple of the 512 chunk.
     workers : int, optional
@@ -572,11 +583,22 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
     if own:
         rslc = RSLC(rslc)
     workers = workers or os.cpu_count() or 1
+    if match_bandwidth is not None:
+        band = list(frequencies)[0] if frequencies else "A"
+        if (frequencies and len(list(frequencies)) > 1) or band == match_bandwidth:
+            raise ValueError(f"match_bandwidth={match_bandwidth!r} geocodes one other band by itself, cut to band "
+                             f"{match_bandwidth}'s range spectrum: pass frequencies=[\"A\"] or leave it out, not {frequencies!r}")
+        frequencies = [band]
+        log(f"frequency {band}: cut to band {match_bandwidth}'s range spectrum")
+        rslc = MatchedRSLC(rslc, band, match_bandwidth, workers=workers)
+    matched = rslc if isinstance(rslc, MatchedRSLC) else None
+    source = rslc if matched is None else matched.source       # the RSLC as it is on disk
     block_size = max(gp.CHUNK, (int(block_size) // gp.CHUNK) * gp.CHUNK)
 
     output = Path(output)
     if output.is_dir():
-        output = output / (default_gslc_name(rslc.granule_id) + ".h5")
+        name = default_gslc_name(rslc.granule_id)
+        output = output / (name + ("" if matched is None else f"_{matched.band}matched{matched.to}") + ".h5")
     if output.exists() and not overwrite:
         raise FileExistsError(f"{output} exists; pass overwrite=True")
     partial = output.with_name(output.name + ".partial")
@@ -628,16 +650,19 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
         for freq, pols in freq_pols.items():
             grid = rslc.radar_grid(freq)
             corrections[freq] = compute_timing_corrections(
-                grid, orbit, rslc.center_frequency(freq), dem=dem_interp,
+                source.radar_grid(freq), orbit, rslc.center_frequency(freq), dem=dem_interp,
                 tec_file=tec_file, solid_earth_tides=solid_earth_tides, check_topside=fix_pixels,
                 tec_azimuth=tec_azimuth)
             _write_timing_corrections(f, freq, corrections[freq])
             # ISCE3 samples every band's exception mask at the first band's pixels
             bands = ([freq] if fix_metadata else list(freq_pols) if freq == first else []) if has_exception else []
+            shifts = (registration or {}).get(freq)
+            if shifts is not None and matched is not None and freq == matched.band:
+                shifts = SampleScaled(shifts, matched.factor)
             stats.update(_geocode_frequency(
                 f, rslc, freq, pols, grids[freq], grid, orbit, dem_interp,
                 corrections[freq], flatten, block_size, workers, log, bands,
-                registration=(registration or {}).get(freq),
+                registration=shifts,
                 range_shift=_range_shift_hook((range_shift or {}).get(freq), corrections[freq], rslc, freq,
                                               clamp=fix_pixels),
                 azimuth_shift=azimuth_shift, fix_metadata=fix_metadata, fix_pixels=fix_pixels))
@@ -660,12 +685,13 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
                 for k, v in range_shift.items() if k in freq_pols},
             azimuth_shift=None if azimuth_shift is None else _describe(azimuth_shift),
             isce3_compatible=isce3_compatible,
+            **({} if matched is None else {"match_bandwidth": matched.to}),
             frequencies=dict(freq_pols), epsg=epsg, bounds=bounds,
             like=str(like) if like is not None else None, snap=snap,
             geo2rdr_threshold=1e-8, geo2rdr_maxiter=25, block_size=block_size,
             output_data_type="complex64_zero_mantissa", mantissa_bits=10)
         _gslc_metadata.populate_metadata(
-            f, rslc, freq_pols, grids, lut_grid, orbit, dem_interp,
+            f, source, freq_pols, grids, lut_grid, orbit, dem_interp,
             granule_id=granule_id, processing_datetime=processing_datetime,
             orbit_file=orbit_file, tec_file=tec_file, flatten=flatten,
             solid_earth_tides=solid_earth_tides, dem_path=dem,
@@ -673,6 +699,11 @@ def geocode_rslc(rslc, output, dem, *, frequencies=None, polarizations=None,
             bounds=bounds, snap=snap, epsg=epsg, software_version=SOFTWARE_VERSION,
             run_config_text=run_text, fix_metadata=fix_metadata)
         gp.decorate_from_spec(f)
+        if matched is not None:
+            group = f[f"{gp.PRODUCT}/grids/frequency{matched.band}"]
+            group["rangeBandwidth"][()] = matched.range_bandwidth
+            group["slantRangeSpacing"][()] = matched.radar_grid(matched.band).range_pixel_spacing
+            group.attrs["matched_bandwidth"] = np.bytes_(matched.description)
     except BaseException:
         f.close()
         partial.unlink(missing_ok=True)
@@ -897,7 +928,7 @@ def _geocode_frequency(f, rslc, freq, pols, geogrid, grid, orbit, dem, corr,
             for c_ in range(0, shape[1], gp.CHUNK):
                 mask_writer.write(row0 + r_, col0 + c_, mask[r_:r_ + gp.CHUNK, c_:c_ + gp.CHUNK])
         if exception_bands:
-            _exception_mask_block(f, rslc, exception_bands, lon, lat, h, grid, orbit,
+            _exception_mask_block(f, getattr(rslc, "source", rslc), exception_bands, lon, lat, h, grid, orbit,
                                   row0, col0, shape)
         with lock:
             progress["done"] += 1

@@ -141,6 +141,22 @@ refuses a mix.
 One departure is always there: the port reads the RSLC's last line and range sample, which ISCE3 drops, so along the
 far-range edge a ribbon about a pixel wide is finite here and NaN in ASF's products, with mask 0 in both.
 
+## Band A at band B's resolution
+
+`geocode_rslc(rslc, out, dem, match_bandwidth="B")` geocodes band A alone, cut to band B's range spectrum beforehand,
+with band B's posting and band A's carrier. An ionospheric screen made from it and band B does not take up a false
+ionosphere on slopes ([why](ionosphere.md#both-bands-at-one-resolution)). Its phase is for the screen only: the
+displacement uses the full band.
+
+- Pass the same `like=` or `bounds`, `tec_file`, `range_shift`, `azimuth_shift` and `registration` as for the full
+  band. A `registration` stays in band A's lines and samples; the geocoding converts it.
+- The window is the ratio of the two bands' mean range spectra, read from the image itself, because band B's spectrum is
+  neither flat nor centred. `nisar_tools.matched_band.matching_window` returns it.
+- The two range grids have to be nested, as NISAR's are: the same first sample, and a whole number of band A's samples to
+  one of band B's.
+- The file is about an eighth of band A's. The cut adds about a minute for a frame, and the cut image takes 3 GB of
+  memory per polarization.
+
 ## Correcting an RSLC's own errors
 
 Two errors of delivered RSLCs are corrected where a band samples its RSLC, like a registration, with the flattening left

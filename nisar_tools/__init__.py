@@ -18,7 +18,8 @@ The main entry points, in pipeline order:
 - `UnwrappedStack`: SNAPHU unwrapping (or a NASA GUNW, read as it is),
   deramping, outlier rejection.
 - `ionosphere` and `nisar_tools.split_spectrum`: the dual-frequency
-  (split-spectrum) ionosphere correction.
+  (split-spectrum) ionosphere correction, from two bands at one range
+  resolution (`geocode_rslc(match_bandwidth="B")`, `nisar_tools.matched_band`).
 - `roff`: NISAR's dense ROFF/GOFF pixel offsets from two RSLCs, ported from ISCE3.
 - `LOSStack`: line-of-sight displacement in metres, positive toward the
   sensor, with the per-pixel look geometry.

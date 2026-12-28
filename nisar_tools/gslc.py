@@ -189,6 +189,8 @@ class GSLC:
         The granule's projection.
     center_frequency : float or None
         The band's centre frequency, in Hz.
+    range_bandwidth : float or None
+        The band's processed range bandwidth, in Hz.
     direction : str
         The orbit pass direction, `"Ascending"` or `"Descending"`.
     datetime : numpy.datetime64 or None
@@ -221,6 +223,10 @@ class GSLC:
         # which is what makes that correction possible.
         self.center_frequency = (
             float(grid["centerFrequency"][()]) if "centerFrequency" in grid else None
+        )
+        # The screens compare it between the two bands (nisar_tools.matched_band).
+        self.range_bandwidth = (
+            float(grid["rangeBandwidth"][()]) if "rangeBandwidth" in grid else None
         )
 
         ident = self._file[IDENT_PATH]

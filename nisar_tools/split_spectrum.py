@@ -46,6 +46,13 @@ Near a rupture the GUNW's screen therefore carries a fraction of the deformation
    pair disagree (`cycle_patches`), the side band reads which one is right (`patch_cycles`,
    `patch_verdict`), for the main band's own data too, at 2 pi a cycle.
 
+What none of this removes is a difference between the bands themselves. Band A's range resolution is 8 times band
+B's (4 in the 20 + 5 MHz mode), so on slopes the two do not see the same ground, and what both have wrong there
+enters `r` as a false ionosphere that follows the relief and grows with the distance between the orbits, 12 times
+enlarged. Take band A's cells from GSLCs cut to band B's range spectrum (`geocode_rslc(match_bandwidth="B")`,
+`nisar_tools.matched_band`), and `phase_a` from the full band's unwrapping as before: `split_spectrum_screen` says
+so when the bands do not match.
+
 The phase convention is the package's interferogram, `reference * conj(secondary)`.
 """
 
@@ -56,6 +63,7 @@ import xarray as xr
 from scipy import ndimage
 
 from . import _fast_screen
+from .matched_band import MATCH_TOLERANCE, warn_unmatched
 
 GSLC_GRID = "science/LSAR/GSLC/grids/frequency{f}"
 
@@ -91,6 +99,18 @@ def _gslc_grid(path, frequency):
         g = f[GSLC_GRID.format(f=frequency)]
         freq = float(g["centerFrequency"][()]) if "centerFrequency" in g else None
         return g["xCoordinates"][()], g["yCoordinates"][()], freq
+
+
+def _range_bandwidth(*paths, frequency):
+    """The narrowest `rangeBandwidth` (Hz) of the GSLCs' band `frequency`, None if one does not say."""
+    import h5py
+
+    out = []
+    for path in paths:
+        with h5py.File(path, "r") as f:
+            g = f[GSLC_GRID.format(f=frequency)]
+            out.append(float(g["rangeBandwidth"][()]) if "rangeBandwidth" in g else None)
+    return None if None in out else min(out)
 
 
 def cell_lattice(x, y, cell):
@@ -270,6 +290,7 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
     data = {"ifg": (("y", "x"), ifg), "p1": (("y", "x"), p1), "p2": (("y", "x"), p2),
             "n": (("y", "x"), n), "coherence": (("y", "x"), coh)}
     model_attrs = {}
+    width = _range_bandwidth(reference, secondary, frequency=frequency)
     if msum is not None:
         with np.errstate(invalid="ignore", divide="ignore"):
             data["model"] = (("y", "x"), np.where(n > 0, msum / np.maximum(n, 1), np.nan))
@@ -282,6 +303,7 @@ def gslc_cells(reference, secondary, frequency, cell=240.0, polarization="HH", b
                "secondary": str(secondary), "polarization": polarization,
                "subswath_mask": subswath_mask if near else bool(subswath_mask),
                **({"near_range_m": float(near_range_m), "near_range_side": near_range_side} if near else {}),
+               **({} if width is None else {"range_bandwidth": width}),
                **model_attrs})
 
 
@@ -764,7 +786,7 @@ def fault_distance(cells, trace_x, trace_y):
 
 def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude=None,
                           min_coherence=0.2, min_pixels_fraction=0.5, sigma_m=(2000.0, 2600.0),
-                          unwrap_sigma=3.0, resolution_a=(6.2, 5.3), resolution_b=(50.0, 5.3), fill="guide",
+                          unwrap_sigma=3.0, resolution_a=None, resolution_b=(50.0, 5.3), fill="guide",
                           fill_m=None, fill_reach_m=None, fill_lever=(1.5, 3.0), order=1, smooth_m=3000.0,
                           fast=False):
     """The dispersive (ionospheric) phase at `f_A`, filtered, on the cells.
@@ -778,7 +800,14 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     (e.g. `fault_distance(...) < 2000`). Cells also need coherence > `min_coherence` in
     both bands and at least `min_pixels_fraction` of their pixels valid in both.
     `resolution_a`/`_b` are (ground range, azimuth) resolutions in metres for the looks of
-    the uncertainty (NISAR 40 + 5 MHz near 37 deg incidence: 6.2 / 50 m by 5.3 m).
+    the uncertainty (NISAR 40 + 5 MHz near 37 deg incidence: 6.2 / 50 m by 5.3 m). `resolution_a`
+    defaults to 6.2 x 5.3 m, and to `resolution_b` for cells of band A matched to band B.
+
+    `cells_a` should come from GSLCs whose band A is cut to band B's range spectrum
+    (`geocode_rslc(match_bandwidth="B")`): its cells take `phase_a`'s whole cycles, so `phase_a` stays the full
+    band's (geocoded with the same options, and with no constant taken off: one would put cells on the edge of a
+    cycle). With band A as delivered, slopes leave a false ionosphere in the screen (`nisar_tools.matched_band`),
+    and a warning says so.
 
     Returns an `xarray.Dataset` on the cells: `screen` (filtered dispersive phase at
     `f_A`, rad; subtract it from the A phase), `sigma` (ISCE3's output sigma), the raw
@@ -802,6 +831,11 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
     f_a = float(cells_a.attrs["center_frequency"])
     f_b = float(cells_b.attrs["center_frequency"])
     k = dispersive_factor(f_a, f_b)
+    width_a, width_b = cells_a.attrs.get("range_bandwidth"), cells_b.attrs.get("range_bandwidth")
+    warn_unmatched(width_a, width_b)
+    if resolution_a is None:
+        same = width_a and width_b and max(width_a, width_b) / min(width_a, width_b) <= MATCH_TOLERANCE
+        resolution_a = resolution_b if same else (6.2, 5.3)
     phi_a, r = dispersive_residual(cells_a, cells_b, phase_a)
     na = cells_a.n.values / float(cells_a.attrs["pixels_per_cell"])
     nb = cells_b.n.values / float(cells_b.attrs["pixels_per_cell"])
@@ -846,6 +880,7 @@ def split_spectrum_screen(cells_a, cells_b, phase_a=None, *, valid=None, exclude
                          "(ISCE3 main_diff_ms_band estimator, in the order of Rosen et al. 2010)",
                "main_band_removed": "per pixel" if "model" in cells_a else "per cell",
                **({"phase_model": cells_a.attrs["phase_model"]} if "model" in cells_a else {}),
+               **({} if width_a is None or width_b is None else {"range_bandwidths": (float(width_a), float(width_b))}),
                "convention": "screen is the ionospheric phase at f_A in the "
                              "reference*conj(secondary) convention: subtract it"})
 
