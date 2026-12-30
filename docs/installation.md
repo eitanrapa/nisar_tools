@@ -19,13 +19,13 @@ The geospatial stack is easier to install from conda-forge than from pip. A comm
 dependencies with conda and then the package with pip:
 
 ```bash
-conda install -c conda-forge h5py "zarr<3" dask rioxarray pyproj snaphu
+conda install -c conda-forge h5py "xarray<2026.9" "zarr<3" dask rioxarray pyproj snaphu
 pip install "nisar-tools @ git+https://github.com/eitanrapa/nisar_tools.git"
 ```
 
 !!! note "zarr 2"
     Stages are stored in the Zarr v2 format, because the v3 specification has no complex data type. The package
-    requires `zarr>=2.18,<3`.
+    requires `zarr>=2.18,<3`, and with it `xarray<2026.9`: later releases of xarray no longer support Zarr 2.
 
 ## With the conda environment file
 

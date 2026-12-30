@@ -14,7 +14,8 @@ dependencies = [
     "numpy",
     "scipy",
     "h5py",
-    "xarray",
+    # xarray 2026.9 dropped zarr 2, and the complex stages need the zarr v2 format.
+    "xarray<2026.9",
     "dask[array]",
     "zarr>=2.18,<3",
     # Used directly: the HDF5 unshuffle in gslc.py and the stage compressor.
